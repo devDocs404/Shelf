@@ -1,0 +1,2331 @@
+use super::{
+    card, modals,
+    theme::{
+        ACCENT_STEEL, BG_CARD, BG_DEEPEST, BG_PAGE, BG_RAISED, BG_RAISED_ACTIVE, BG_RAISED_HOVER,
+        FONT_MONO, FONT_UI, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER, PRIMARY_BTN_TEXT,
+        SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, ShelfAssets, TEXT_MUTED, TEXT_PRIMARY,
+        TEXT_SECONDARY, c, c_alpha, configure_gpui_theme, floating_shadow, hairline_default,
+        hairline_hover, hairline_subtle, keycap, parse_hex_rgb, svg_icon, top_highlight_shadow,
+    },
+};
+use flume::{Receiver, Sender};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Root,
+    input::{Input, InputEvent, InputState},
+};
+use shelf::{
+    core::{
+        catalog, github, installer,
+        model::{
+            AppStatus, Catalog, CatalogApp, InstalledApp, ReadmeCacheEntry, ReleaseCache,
+            ReleaseInfo, RepoCache, RepoMetadata, ShelfConfig, ShelfState, TaskPhase, TaskProgress,
+            compute_app_status, format_bytes, is_update_available, unix_now,
+        },
+        self_update,
+        storage::{self, StoragePaths},
+    },
+    platform,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+actions!(shelf, [FocusSearch, EscapeAction, RefreshAll]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Apps,
+    Updates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFilter {
+    All,
+    Community,
+    MyApps,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFilter {
+    All,
+    Installed,
+    Updates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailsTab {
+    Overview,
+    ReleaseNotes,
+    Packages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortBy {
+    Name,
+    Status,
+    Category,
+}
+
+impl SortBy {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Status,
+            Self::Status => Self::Category,
+            Self::Category => Self::Name,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Status => "Status",
+            Self::Category => "Category",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Grid,
+    List,
+}
+
+#[derive(Clone)]
+pub struct AddAppDraft {
+    pub repo_input: Entity<InputState>,
+    pub name_input: Entity<InputState>,
+    pub tagline_input: Entity<InputState>,
+    pub category_input: Entity<InputState>,
+    pub accent: String,
+    pub probing: bool,
+    pub probe_error: Option<String>,
+    pub probed_app: Option<CatalogApp>,
+    pub probed_release: Option<ReleaseInfo>,
+    pub probed_meta: Option<RepoMetadata>,
+}
+
+pub struct SettingsDraft {
+    pub catalog_url_input: Entity<InputState>,
+    pub apps_dir_input: Entity<InputState>,
+    pub token_input: Entity<InputState>,
+    pub self_repo_input: Entity<InputState>,
+    pub enable_community_apps: bool,
+    pub check_on_startup: bool,
+    pub create_shortcuts: bool,
+    pub show_advanced: bool,
+    pub token_configured: bool,
+    pub clear_token_requested: bool,
+}
+
+pub enum ModalState {
+    None,
+    Details(String),
+    AddApp(Box<AddAppDraft>),
+    Settings(SettingsDraft),
+    ConfirmUninstall(String),
+}
+
+pub struct ActiveJob {
+    pub progress: TaskProgress,
+    pub cancel: Arc<AtomicBool>,
+}
+
+pub type ProbeOutcome = Result<(CatalogApp, Option<ReleaseInfo>, RepoMetadata), String>;
+
+pub enum WorkerEvent {
+    ReleaseChecked {
+        app_id: String,
+        outcome: Result<ReleaseInfo, String>,
+    },
+    RepoMetadataChecked {
+        app_id: String,
+        outcome: Result<RepoMetadata, String>,
+    },
+    ReadmeFetched {
+        app_id: String,
+        outcome: Result<Option<ReadmeCacheEntry>, String>,
+    },
+    AllChecksFinished,
+    RemoteCatalogSynced {
+        res: Result<Catalog, String>,
+        is_default_feed: bool,
+    },
+    IconCached {
+        app_id: String,
+        path: PathBuf,
+    },
+    JobProgress {
+        app_id: String,
+        progress: TaskProgress,
+    },
+    InstallFinished {
+        app_id: String,
+        result: Result<InstalledApp, String>,
+    },
+    UninstallFinished {
+        app_id: String,
+        result: Result<(), String>,
+    },
+    RepoProbed(Box<ProbeOutcome>),
+    ShelfUpdateChecked(Result<Option<ReleaseInfo>, String>),
+    ShelfSelfUpdateProgress(TaskProgress),
+    ShelfSelfUpdateFinished(Result<(), String>),
+    DiskUsageUpdated(u64),
+    UninstallPreviewSize {
+        app_id: String,
+        bytes: u64,
+    },
+    CacheCleared(Result<(), String>),
+}
+
+#[derive(Clone)]
+pub struct Toast {
+    pub message: String,
+    pub is_error: bool,
+}
+
+pub struct ShelfApp {
+    pub paths: StoragePaths,
+    pub config: ShelfConfig,
+    pub state: ShelfState,
+    pub release_cache: ReleaseCache,
+    pub repo_cache: RepoCache,
+    pub readme_cache: BTreeMap<String, ReadmeCacheEntry>,
+    pub readme_errors: BTreeMap<String, String>,
+    pub loading_readme_for: Option<String>,
+    pub base_catalog: Catalog,
+    pub remote_catalog: Option<Catalog>,
+    pub apps: Vec<CatalogApp>,
+    pub categories: Vec<String>,
+    pub accent_cache: BTreeMap<String, Rgba>,
+    pub cached_icons: BTreeMap<String, PathBuf>,
+    pub managed_disk_bytes: u64,
+
+    pub tab: Tab,
+    pub source_filter: SourceFilter,
+    pub status_filter: StatusFilter,
+    pub category_filter: Option<String>,
+    pub sort_by: SortBy,
+    pub view_mode: ViewMode,
+    pub details_tab: DetailsTab,
+
+    pub search_input: Entity<InputState>,
+    pub focus_handle: FocusHandle,
+
+    pub open_menu_app: Option<String>,
+    pub modal: ModalState,
+    pub uninstall_preview_bytes: Option<(String, u64)>,
+    pub active_jobs: BTreeMap<String, ActiveJob>,
+    pub checking_updates: bool,
+    pub syncing_catalog: bool,
+    pub shelf_update: Option<ReleaseInfo>,
+    pub shelf_updating: Option<TaskProgress>,
+    pub toast: Option<Toast>,
+
+    pub tx: Sender<WorkerEvent>,
+    chrome_applied: bool,
+}
+
+pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(Ok(())));
+    let startup = outcome.clone();
+
+    Application::new().with_assets(ShelfAssets).run(move |cx| {
+        gpui_component::init(cx);
+        configure_gpui_theme(cx);
+
+        cx.bind_keys([
+            KeyBinding::new("ctrl-k", FocusSearch, Some("ShelfRoot")),
+            KeyBinding::new("escape", EscapeAction, Some("ShelfRoot")),
+            KeyBinding::new("f5", RefreshAll, Some("ShelfRoot")),
+        ]);
+
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1140.), px(700.)), cx);
+        let result = cx.open_window(
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Shelf".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(760.), px(520.))),
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some("shelf".into()),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let data_override = data_dir_override.clone();
+                let view = cx.new(|cx| ShelfApp::new(data_override, window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        );
+
+        match result {
+            Ok(_) => cx.activate(true),
+            Err(err) => {
+                *startup.borrow_mut() = Err(err);
+                cx.quit();
+            }
+        }
+    });
+
+    outcome.replace(Ok(()))
+}
+
+impl ShelfApp {
+    fn new(
+        data_dir_override: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_paths = StoragePaths::resolve(data_dir_override.as_deref(), None);
+        let config = storage::load_config_and_token(&initial_paths).unwrap_or_default();
+        let paths = initial_paths.with_apps_dir(config.apps_dir.as_deref());
+        let _ = paths.ensure_dirs();
+        storage::cleanup_orphaned_staging(&paths);
+
+        let state = storage::load_state(&paths).unwrap_or_default();
+        let release_cache = storage::load_release_cache(&paths);
+        let repo_cache = storage::load_repo_cache(&paths);
+        let base_catalog = catalog::load_embedded_catalog().unwrap_or(Catalog {
+            version: 1,
+            name: "Community".into(),
+            apps: Vec::new(),
+        });
+        let remote_catalog = storage::load_cached_remote_catalog(&paths);
+
+        let mut cached_icons = BTreeMap::new();
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search")
+                .clean_on_escape()
+        });
+        cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let (tx, rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = flume::unbounded();
+
+        let mut app = Self {
+            paths,
+            config,
+            state,
+            release_cache,
+            repo_cache,
+            readme_cache: BTreeMap::new(),
+            readme_errors: BTreeMap::new(),
+            loading_readme_for: None,
+            base_catalog,
+            remote_catalog,
+            apps: Vec::new(),
+            categories: Vec::new(),
+            accent_cache: BTreeMap::new(),
+            cached_icons: BTreeMap::new(),
+            managed_disk_bytes: 0,
+            tab: Tab::Apps,
+            source_filter: SourceFilter::All,
+            status_filter: StatusFilter::All,
+            category_filter: None,
+            sort_by: SortBy::Name,
+            view_mode: ViewMode::Grid,
+            details_tab: DetailsTab::Overview,
+            search_input,
+            focus_handle: cx.focus_handle(),
+            open_menu_app: None,
+            modal: ModalState::None,
+            uninstall_preview_bytes: None,
+            active_jobs: BTreeMap::new(),
+            checking_updates: false,
+            syncing_catalog: false,
+            shelf_update: None,
+            shelf_updating: None,
+            toast: None,
+            tx,
+            chrome_applied: false,
+        };
+
+        app.rebuild_merged_apps();
+        for item in &app.apps {
+            let p = app.paths.icons_dir.join(format!("{}.png", item.id));
+            if p.exists() {
+                cached_icons.insert(item.id.clone(), p);
+            }
+        }
+        app.cached_icons = cached_icons;
+
+        app.spawn_disk_usage_refresh();
+        app.spawn_icon_fetches();
+        if app.config.check_updates_on_startup {
+            app.start_check_all_updates_impl(false);
+            app.start_check_shelf_update();
+        }
+
+        // Pure event-driven async listener: 0 idle CPU wakeups, instant UI updates.
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(first) = rx.recv_async().await {
+                let mut batch = vec![first];
+                while let Ok(ev) = rx.try_recv() {
+                    batch.push(ev);
+                }
+                let alive = this.update_in(cx, |app, _, cx| {
+                    for ev in batch {
+                        app.handle_worker_event(ev, cx);
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        app
+    }
+
+    fn handle_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
+        match ev {
+            WorkerEvent::ReleaseChecked { app_id, outcome } => match outcome {
+                Ok(info) => {
+                    self.release_cache.entries.insert(app_id, info);
+                }
+                Err(err) => self.set_toast(err, true),
+            },
+            WorkerEvent::RepoMetadataChecked { app_id, outcome } => {
+                if let Ok(meta) = outcome {
+                    self.repo_cache.entries.insert(app_id, meta);
+                }
+            }
+            WorkerEvent::ReadmeFetched { app_id, outcome } => {
+                if self.loading_readme_for.as_deref() == Some(app_id.as_str()) {
+                    self.loading_readme_for = None;
+                }
+                match outcome {
+                    Ok(Some(entry)) => {
+                        self.readme_errors.remove(&app_id);
+                        let _ = storage::save_readme_cache(&self.paths, &app_id, &entry);
+                        self.readme_cache.insert(app_id, entry);
+                    }
+                    Ok(None) => {
+                        self.readme_errors.remove(&app_id);
+                    }
+                    Err(err) => {
+                        self.readme_errors.insert(app_id, err);
+                    }
+                }
+            }
+            WorkerEvent::AllChecksFinished => {
+                self.checking_updates = false;
+                let _ = storage::save_release_cache(&self.paths, &self.release_cache);
+                let _ = storage::save_repo_cache(&self.paths, &self.repo_cache);
+            }
+            WorkerEvent::RemoteCatalogSynced { res, is_default_feed } => {
+                self.syncing_catalog = false;
+                match res {
+                    Ok(cat) => {
+                        let _ = storage::save_cached_remote_catalog(&self.paths, &cat);
+                        self.remote_catalog = Some(cat);
+                        self.rebuild_merged_apps();
+                        self.spawn_icon_fetches();
+                        self.start_check_all_updates_impl(false);
+                        if !is_default_feed {
+                            self.set_toast("Catalog synced", false);
+                        }
+                    }
+                    Err(err) => {
+                        // Silently fall back to embedded community.json when default feed returns 404.
+                        let is_unpushed_default =
+                            is_default_feed && err.contains("HTTP 404");
+                        if !is_unpushed_default {
+                            self.set_toast(err, true);
+                        }
+                    }
+                }
+            }
+            WorkerEvent::IconCached { app_id, path } => {
+                self.cached_icons.insert(app_id, path);
+            }
+            WorkerEvent::JobProgress { app_id, progress } => {
+                if let Some(job) = self.active_jobs.get_mut(&app_id) {
+                    job.progress = progress;
+                }
+            }
+            WorkerEvent::InstallFinished { app_id, result } => {
+                self.active_jobs.remove(&app_id);
+                match result {
+                    Ok(installed) => {
+                        let app_name = self.app_name(&app_id);
+                        let ver = installed.version.clone();
+                        self.state.installed.insert(app_id, installed);
+                        if let Err(err) = storage::save_state(&self.paths, &self.state) {
+                            self.set_toast(err, true);
+                        } else {
+                            self.set_toast(format!("{app_name} {ver} installed"), false);
+                        }
+                        self.spawn_disk_usage_refresh();
+                    }
+                    Err(err) => self.set_toast(err, true),
+                }
+            }
+            WorkerEvent::UninstallFinished { app_id, result } => {
+                self.active_jobs.remove(&app_id);
+                match result {
+                    Ok(()) => {
+                        let app_name = self.app_name(&app_id);
+                        self.state.installed.remove(&app_id);
+                        if let Err(err) = storage::save_state(&self.paths, &self.state) {
+                            self.set_toast(err, true);
+                        } else {
+                            self.set_toast(format!("Uninstalled {app_name}"), false);
+                        }
+                        self.spawn_disk_usage_refresh();
+                    }
+                    Err(err) => self.set_toast(err, true),
+                }
+            }
+            WorkerEvent::RepoProbed(res) => {
+                if let ModalState::AddApp(draft) = &mut self.modal {
+                    draft.probing = false;
+                    match *res {
+                        Ok((app, release, meta)) => {
+                            draft.probe_error = None;
+                            draft.probed_app = Some(app);
+                            draft.probed_release = release;
+                            draft.probed_meta = Some(meta);
+                        }
+                        Err(err) => draft.probe_error = Some(err),
+                    }
+                }
+            }
+            WorkerEvent::ShelfUpdateChecked(res) => match res {
+                Ok(opt) => self.shelf_update = opt,
+                Err(err) => self.set_toast(err, true),
+            },
+            WorkerEvent::ShelfSelfUpdateProgress(p) => {
+                self.shelf_updating = Some(p);
+            }
+            WorkerEvent::ShelfSelfUpdateFinished(res) => {
+                self.shelf_updating = None;
+                match res {
+                    Ok(()) => cx.quit(),
+                    Err(err) => self.set_toast(err, true),
+                }
+            }
+            WorkerEvent::DiskUsageUpdated(bytes) => {
+                self.managed_disk_bytes = bytes;
+            }
+            WorkerEvent::UninstallPreviewSize { app_id, bytes } => {
+                self.uninstall_preview_bytes = Some((app_id, bytes));
+            }
+            WorkerEvent::CacheCleared(res) => match res {
+                Ok(()) => {
+                    self.release_cache = Default::default();
+                    self.repo_cache = Default::default();
+                    self.readme_cache.clear();
+                    self.cached_icons.clear();
+                    self.remote_catalog = None;
+                    self.rebuild_merged_apps();
+                    self.set_toast("Cache cleared", false);
+                    self.spawn_icon_fetches();
+                    self.start_check_all_updates();
+                }
+                Err(err) => self.set_toast(err, true),
+            },
+        }
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast {
+            message: msg.into(),
+            is_error,
+        });
+    }
+
+    pub fn open_details_modal(&mut self, app_id: String) {
+        self.open_menu_app = None;
+        self.details_tab = DetailsTab::Overview;
+        self.modal = ModalState::Details(app_id.clone());
+        self.fetch_readme_for_app(app_id);
+    }
+
+    pub fn fetch_readme_for_app(&mut self, app_id: String) {
+        self.readme_errors.remove(&app_id);
+
+        if !self.readme_cache.contains_key(&app_id)
+            && let Some(disk_entry) = storage::load_readme_cache(&self.paths, &app_id)
+        {
+            self.readme_cache.insert(app_id.clone(), disk_entry);
+        }
+
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id) else {
+            return;
+        };
+        let repo = app.source.repo().to_string();
+        let cached = self.readme_cache.get(&app_id).cloned();
+        if cached.is_none() {
+            self.loading_readme_for = Some(app_id.clone());
+        }
+        let token = self.config.github_token.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = github::fetch_repo_readme(&repo, cached.as_ref(), token.as_deref()).map(
+                |out| match out {
+                    github::ReadmeFetchOutcome::Updated(opt) => opt,
+                    github::ReadmeFetchOutcome::NotModified(entry) => Some(entry),
+                },
+            );
+            let _ = tx.send(WorkerEvent::ReadmeFetched {
+                app_id,
+                outcome: res,
+            });
+        });
+    }
+
+    pub fn open_uninstall_modal(&mut self, app_id: String) {
+        self.open_menu_app = None;
+        self.uninstall_preview_bytes = None;
+
+        if let Some(inst) = self.state.installed.get(&app_id)
+            && inst.install_kind.is_portable()
+            && inst.install_dir.exists()
+        {
+            let dir = inst.install_dir.clone();
+            let id = app_id.clone();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let bytes = storage::dir_size_bytes(&dir);
+                let _ = tx.send(WorkerEvent::UninstallPreviewSize { app_id: id, bytes });
+            });
+        }
+
+        self.modal = ModalState::ConfirmUninstall(app_id);
+    }
+
+    pub fn toggle_card_menu(&mut self, app_id: String) {
+        if self.open_menu_app.as_deref() == Some(app_id.as_str()) {
+            self.open_menu_app = None;
+        } else {
+            self.open_menu_app = Some(app_id);
+        }
+    }
+
+    pub fn app_name(&self, id: &str) -> String {
+        self.apps
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    pub fn app_accent(&self, app: &CatalogApp) -> Rgba {
+        self.accent_cache
+            .get(&app.id)
+            .copied()
+            .unwrap_or_else(|| parse_hex_rgb(&app.accent))
+    }
+
+    pub fn rebuild_merged_apps(&mut self) {
+        self.apps = catalog::merge_catalogs(
+            self.base_catalog.clone(),
+            self.remote_catalog.clone(),
+            &self.config.custom_apps,
+            &self.config.hidden_app_ids,
+            self.config.enable_community_apps,
+        );
+        if !self.config.enable_community_apps {
+            self.source_filter = SourceFilter::All;
+        }
+        let mut cats = BTreeSet::new();
+        let mut accents = BTreeMap::new();
+        for app in &self.apps {
+            if !app.category.trim().is_empty() {
+                cats.insert(app.category.clone());
+            }
+            accents.insert(app.id.clone(), parse_hex_rgb(&app.accent));
+        }
+        self.categories = cats.into_iter().collect();
+        self.accent_cache = accents;
+        if let Some(selected_cat) = &self.category_filter
+            && !self.categories.contains(selected_cat)
+        {
+            self.category_filter = None;
+        }
+    }
+
+    fn spawn_disk_usage_refresh(&self) {
+        let dirs: Vec<PathBuf> = self
+            .state
+            .installed
+            .values()
+            .filter(|i| i.install_kind.is_portable() && i.install_dir.exists())
+            .map(|i| i.install_dir.clone())
+            .collect();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let total: u64 = dirs.iter().map(|d| storage::dir_size_bytes(d)).sum();
+            let _ = tx.send(WorkerEvent::DiskUsageUpdated(total));
+        });
+    }
+
+    pub fn spawn_icon_fetches(&self) {
+        for app in &self.apps {
+            let Some(url) = app.icon_url.clone().filter(|u| !u.trim().is_empty()) else {
+                continue;
+            };
+            let dest = self.paths.icons_dir.join(format!("{}.png", app.id));
+            if dest.exists() {
+                continue;
+            }
+            let app_id = app.id.clone();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(path) = github::fetch_and_cache_icon(&url, &dest) {
+                    let _ = tx.send(WorkerEvent::IconCached { app_id, path });
+                }
+            });
+        }
+    }
+
+    pub fn start_check_all_updates(&mut self) {
+        self.start_check_all_updates_impl(true);
+    }
+
+    pub fn start_check_all_updates_impl(&mut self, force: bool) {
+        if self.checking_updates {
+            return;
+        }
+        const STARTUP_FRESHNESS_SECS: u64 = 15 * 60;
+        let now = unix_now();
+
+        let apps_to_check: Vec<CatalogApp> = self
+            .apps
+            .iter()
+            .filter(|app| {
+                if force {
+                    return true;
+                }
+                let rel_fresh = self
+                    .release_cache
+                    .entries
+                    .get(&app.id)
+                    .is_some_and(|r| now.saturating_sub(r.checked_at_unix) < STARTUP_FRESHNESS_SECS);
+                let repo_fresh = self
+                    .repo_cache
+                    .entries
+                    .get(&app.id)
+                    .is_some_and(|m| now.saturating_sub(m.checked_at_unix) < STARTUP_FRESHNESS_SECS);
+                !(rel_fresh && repo_fresh)
+            })
+            .cloned()
+            .collect();
+
+        let release_cache = self.release_cache.clone();
+        let repo_cache = self.repo_cache.clone();
+        let token = self.config.github_token.clone();
+        let tx = self.tx.clone();
+
+        if self.config.enable_community_apps {
+            let custom_url = self
+                .config
+                .catalog_url
+                .clone()
+                .filter(|s| !s.trim().is_empty());
+            let is_default_feed = custom_url.is_none();
+            let feed_url = custom_url.unwrap_or_else(|| catalog::DEFAULT_COMMUNITY_CATALOG_URL.into());
+
+            self.syncing_catalog = true;
+            let tok = token.clone();
+            let tx_cat = tx.clone();
+            std::thread::spawn(move || {
+                let res = catalog::fetch_remote_catalog(&feed_url, tok.as_deref());
+                let _ = tx_cat.send(WorkerEvent::RemoteCatalogSynced {
+                    res,
+                    is_default_feed,
+                });
+            });
+        }
+
+        if apps_to_check.is_empty() {
+            return;
+        }
+
+        self.checking_updates = true;
+        std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for app in &apps_to_check {
+                    let cached_rel = release_cache.entries.get(&app.id);
+                    let cached_repo = repo_cache.entries.get(&app.id);
+                    let tok = token.as_deref();
+                    let tx_app = tx.clone();
+                    scope.spawn(move || {
+                        let rel_res = github::fetch_latest_release(&app.source, cached_rel, tok)
+                            .map(|o| o.into_info());
+                        let _ = tx_app.send(WorkerEvent::ReleaseChecked {
+                            app_id: app.id.clone(),
+                            outcome: rel_res,
+                        });
+
+                        let repo_res =
+                            github::fetch_repo_metadata(app.source.repo(), cached_repo, tok)
+                                .map(|o| o.into_meta());
+                        let _ = tx_app.send(WorkerEvent::RepoMetadataChecked {
+                            app_id: app.id.clone(),
+                            outcome: repo_res,
+                        });
+                    });
+                }
+            });
+            let _ = tx.send(WorkerEvent::AllChecksFinished);
+        });
+    }
+
+    pub fn start_check_single_update(&self, app_id: &str) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        let cached_rel = self.release_cache.entries.get(&app.id).cloned();
+        let cached_repo = self.repo_cache.entries.get(&app.id).cloned();
+        let token = self.config.github_token.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let rel_res =
+                github::fetch_latest_release(&app.source, cached_rel.as_ref(), token.as_deref())
+                    .map(|o| o.into_info());
+            let _ = tx.send(WorkerEvent::ReleaseChecked {
+                app_id: app.id.clone(),
+                outcome: rel_res,
+            });
+            let repo_res = github::fetch_repo_metadata(
+                app.source.repo(),
+                cached_repo.as_ref(),
+                token.as_deref(),
+            )
+            .map(|o| o.into_meta());
+            let _ = tx.send(WorkerEvent::RepoMetadataChecked {
+                app_id: app.id,
+                outcome: repo_res,
+            });
+            let _ = tx.send(WorkerEvent::AllChecksFinished);
+        });
+    }
+
+    pub fn start_install_or_update(&mut self, app_id: &str) {
+        if self.active_jobs.contains_key(app_id) {
+            return;
+        }
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        let Some(release) = self.release_cache.entries.get(app_id).cloned() else {
+            self.set_toast(format!("Fetching release metadata for {}", app.name), false);
+            self.start_check_single_update(app_id);
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let initial_progress = TaskProgress {
+            phase: TaskPhase::Downloading,
+            bytes_done: 0,
+            bytes_total: release.selected_asset.as_ref().map(|a| a.size),
+            message: format!("Starting {}", app.name),
+        };
+        self.active_jobs.insert(
+            app_id.to_string(),
+            ActiveJob {
+                progress: initial_progress,
+                cancel: cancel.clone(),
+            },
+        );
+
+        let paths = self.paths.clone();
+        let config = self.config.clone();
+        let existing = self.state.installed.get(app_id).cloned();
+        let tx = self.tx.clone();
+        let id = app.id.clone();
+
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let id_prog = id.clone();
+            let result = installer::install_or_update_app(
+                &paths,
+                &config,
+                &app,
+                &release,
+                existing.as_ref(),
+                cancel,
+                move |progress| {
+                    let _ = tx_prog.send(WorkerEvent::JobProgress {
+                        app_id: id_prog.clone(),
+                        progress,
+                    });
+                },
+            );
+            let _ = tx.send(WorkerEvent::InstallFinished { app_id: id, result });
+        });
+    }
+
+    pub fn start_update_all(&mut self) {
+        let ids: Vec<String> = self
+            .apps
+            .iter()
+            .filter(|a| self.is_app_update_available(&a.id))
+            .map(|a| a.id.clone())
+            .collect();
+        for id in ids {
+            self.start_install_or_update(&id);
+        }
+    }
+
+    pub fn cancel_job(&mut self, app_id: &str) {
+        if let Some(job) = self.active_jobs.get(app_id) {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn start_uninstall(&mut self, app_id: &str) {
+        if self.active_jobs.contains_key(app_id) {
+            return;
+        }
+        let Some(installed) = self.state.installed.get(app_id).cloned() else {
+            return;
+        };
+        let app_name = self.app_name(app_id);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_jobs.insert(
+            app_id.to_string(),
+            ActiveJob {
+                progress: TaskProgress {
+                    phase: TaskPhase::Uninstalling,
+                    bytes_done: 0,
+                    bytes_total: None,
+                    message: format!("Uninstalling {app_name}"),
+                },
+                cancel,
+            },
+        );
+
+        let tx = self.tx.clone();
+        let id = app_id.to_string();
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let id_prog = id.clone();
+            let result = installer::uninstall_app(&app_name, &installed, move |progress| {
+                let _ = tx_prog.send(WorkerEvent::JobProgress {
+                    app_id: id_prog.clone(),
+                    progress,
+                });
+            });
+            let _ = tx.send(WorkerEvent::UninstallFinished { app_id: id, result });
+        });
+    }
+
+    pub fn launch_app(&mut self, app_id: &str) {
+        let Some(installed) = self.state.installed.get(app_id) else {
+            return;
+        };
+        if let Err(err) =
+            platform::launch_executable(&installed.executable_path, &installed.install_dir)
+        {
+            self.set_toast(err, true);
+        }
+    }
+
+    pub fn toggle_desktop_shortcut(&mut self, app_id: &str) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        let Some(installed) = self.state.installed.get_mut(app_id) else {
+            return;
+        };
+        let Some(desk) = platform::desktop_dir() else {
+            self.set_toast("Desktop directory unavailable", true);
+            return;
+        };
+        let lnk = desk.join(format!("{}.lnk", app.name));
+        if lnk.exists() {
+            platform::remove_shortcut(&lnk);
+            installed.shortcuts.retain(|p| p != &lnk);
+            let _ = storage::save_state(&self.paths, &self.state);
+            self.set_toast(format!("Removed desktop shortcut for {}", app.name), false);
+        } else {
+            match platform::create_shortcut(&installed.executable_path, &lnk, &app.tagline) {
+                Ok(()) => {
+                    installed.shortcuts.push(lnk);
+                    let _ = storage::save_state(&self.paths, &self.state);
+                    self.set_toast(format!("Created desktop shortcut for {}", app.name), false);
+                }
+                Err(err) => self.set_toast(err, true),
+            }
+        }
+    }
+
+    pub fn remove_custom_app(&mut self, app_id: &str) {
+        let is_user = self.config.custom_apps.iter().any(|a| a.id == app_id);
+        if is_user {
+            self.config.custom_apps.retain(|a| a.id != app_id);
+        } else if !self.config.hidden_app_ids.contains(&app_id.to_string()) {
+            self.config.hidden_app_ids.push(app_id.to_string());
+        }
+        let _ = storage::save_config(&self.paths, &self.config);
+        self.rebuild_merged_apps();
+        self.set_toast("Removed from Shelf", false);
+    }
+
+    pub fn start_check_shelf_update(&self) {
+        let Some(repo) = self
+            .config
+            .shelf_self_repo
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let token = self.config.github_token.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = self_update::check_shelf_update(&repo, token.as_deref());
+            let _ = tx.send(WorkerEvent::ShelfUpdateChecked(res));
+        });
+    }
+
+    pub fn start_apply_shelf_update(&mut self) {
+        let Some(rel) = self.shelf_update.clone() else {
+            return;
+        };
+        if self.shelf_updating.is_some() {
+            return;
+        }
+        self.shelf_updating = Some(TaskProgress {
+            phase: TaskPhase::Downloading,
+            bytes_done: 0,
+            bytes_total: rel.selected_asset.as_ref().map(|a| a.size),
+            message: "Updating Shelf".into(),
+        });
+        let token = self.config.github_token.clone();
+        let tx = self.tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res = self_update::download_and_apply_self_update(
+                &rel,
+                token.as_deref(),
+                cancel,
+                move |p| {
+                    let _ = tx_prog.send(WorkerEvent::ShelfSelfUpdateProgress(p));
+                },
+            );
+            let _ = tx.send(WorkerEvent::ShelfSelfUpdateFinished(res));
+        });
+    }
+
+    pub fn open_add_app_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu_app = None;
+        let repo_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("owner/repo or GitHub URL")
+        });
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("App name"));
+        let tagline_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Short description"));
+        let category_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("Utilities")
+                .placeholder("Category")
+        });
+        repo_input.update(cx, |s, cx| s.focus(window, cx));
+
+        self.modal = ModalState::AddApp(Box::new(AddAppDraft {
+            repo_input,
+            name_input,
+            tagline_input,
+            category_input,
+            accent: "#58A6FF".into(),
+            probing: false,
+            probe_error: None,
+            probed_app: None,
+            probed_release: None,
+            probed_meta: None,
+        }));
+    }
+
+    pub fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu_app = None;
+        let token_configured = self
+            .config
+            .github_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+
+        let catalog_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(self.config.catalog_url.clone().unwrap_or_default())
+                .placeholder(catalog::DEFAULT_COMMUNITY_CATALOG_URL)
+        });
+        let apps_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(self.paths.apps_dir.display().to_string())
+                .placeholder("Portable apps folder")
+        });
+        let token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(if token_configured {
+                    "Enter new token to replace"
+                } else {
+                    "Optional GitHub token (ghp_...)"
+                })
+        });
+        let self_repo_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(self.config.shelf_self_repo.clone().unwrap_or_default())
+                .placeholder("owner/Shelf")
+        });
+
+        self.modal = ModalState::Settings(SettingsDraft {
+            catalog_url_input,
+            apps_dir_input,
+            token_input,
+            self_repo_input,
+            enable_community_apps: self.config.enable_community_apps,
+            check_on_startup: self.config.check_updates_on_startup,
+            create_shortcuts: self.config.create_start_menu_shortcuts,
+            show_advanced: false,
+            token_configured,
+            clear_token_requested: false,
+        });
+    }
+
+    pub fn browse_apps_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose install folder for portable apps".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let ModalState::Settings(draft) = &app.modal {
+                    let chosen_str = chosen.display().to_string();
+                    draft
+                        .apps_dir_input
+                        .update(cx, |s, cx| s.set_value(chosen_str, window, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn export_my_apps_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.custom_apps.is_empty() {
+            self.set_toast("No apps in My Apps to export", true);
+            return;
+        }
+        let start_dir = platform::desktop_dir().unwrap_or_else(|| self.paths.root.clone());
+        let apps_snapshot = self.config.custom_apps.clone();
+        let rx = cx.prompt_for_new_path(&start_dir, Some("shelf-my-apps.json"));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else {
+                return;
+            };
+            let count = apps_snapshot.len();
+            let res = storage::export_my_apps(&dest, &apps_snapshot);
+            let _ = this.update_in(cx, |app, _, cx| {
+                match res {
+                    Ok(()) => app.set_toast(format!("Exported {count} apps from My Apps"), false),
+                    Err(err) => app.set_toast(err, true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn import_my_apps_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import My Apps backup JSON".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(src) = paths.into_iter().next() else {
+                return;
+            };
+            let res = storage::import_my_apps(&src);
+            let _ = this.update_in(cx, |app, _, cx| {
+                match res {
+                    Ok(imported) => {
+                        let mut added = 0usize;
+                        for mut entry in imported {
+                            entry.user_added = true;
+                            if app.config.custom_apps.iter().any(|existing| existing.id == entry.id) {
+                                continue;
+                            }
+                            app.config.custom_apps.push(entry);
+                            added += 1;
+                        }
+                        if let Err(err) = storage::save_config(&app.paths, &app.config) {
+                            app.set_toast(err, true);
+                        } else {
+                            app.rebuild_merged_apps();
+                            app.spawn_icon_fetches();
+                            app.start_check_all_updates();
+                            app.set_toast(format!("Imported {added} apps into My Apps"), false);
+                        }
+                    }
+                    Err(err) => app.set_toast(err, true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_app_cache(&self) {
+        let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = storage::clear_cache(&paths);
+            let _ = tx.send(WorkerEvent::CacheCleared(res));
+        });
+    }
+
+    pub fn is_app_update_available(&self, app_id: &str) -> bool {
+        let Some(inst) = self.state.installed.get(app_id) else {
+            return false;
+        };
+        let Some(rel) = self.release_cache.entries.get(app_id) else {
+            return false;
+        };
+        is_update_available(&inst.version, &rel.version)
+    }
+
+    pub fn update_count(&self) -> usize {
+        self.apps
+            .iter()
+            .filter(|a| self.is_app_update_available(&a.id))
+            .count()
+    }
+
+    /// Returns sorted indices into `self.apps` without cloning `CatalogApp` records.
+    pub fn filtered_app_indices(&self, cx: &App) -> Vec<usize> {
+        let query = self.search_input.read(cx).value().to_ascii_lowercase();
+        let mut indices: Vec<usize> = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| {
+                if self.tab == Tab::Updates && !self.is_app_update_available(&app.id) {
+                    return false;
+                }
+                match self.source_filter {
+                    SourceFilter::All => {}
+                    SourceFilter::Community => {
+                        if app.user_added {
+                            return false;
+                        }
+                    }
+                    SourceFilter::MyApps => {
+                        if !app.user_added {
+                            return false;
+                        }
+                    }
+                }
+                match self.status_filter {
+                    StatusFilter::All => {}
+                    StatusFilter::Installed => {
+                        if !self.state.installed.contains_key(&app.id) {
+                            return false;
+                        }
+                    }
+                    StatusFilter::Updates => {
+                        if !self.is_app_update_available(&app.id) {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(cat) = &self.category_filter
+                    && &app.category != cat
+                {
+                    return false;
+                }
+                if !query.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        app.name, app.tagline, app.author, app.category
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(&query) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+
+        indices.sort_by(|&ia, &ib| {
+            let a = &self.apps[ia];
+            let b = &self.apps[ib];
+            match self.sort_by {
+                SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+                SortBy::Category => a
+                    .category
+                    .cmp(&b.category)
+                    .then_with(|| a.name.cmp(&b.name)),
+                SortBy::Status => {
+                    let rank = |id: &str| match compute_app_status(
+                        self.state.installed.get(id),
+                        self.release_cache.entries.get(id),
+                    ) {
+                        AppStatus::UpdateAvailable { .. } => 0,
+                        AppStatus::InstalledUpToDate(_) => 1,
+                        AppStatus::NotInstalled => 2,
+                    };
+                    rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.name.cmp(&b.name))
+                }
+            }
+        });
+
+        indices
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_menu_app.is_some() {
+            self.open_menu_app = None;
+            cx.notify();
+            return;
+        }
+        if !matches!(self.modal, ModalState::None) {
+            self.modal = ModalState::None;
+            cx.notify();
+            return;
+        }
+        if !self.search_input.read(cx).value().is_empty() {
+            self.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+        }
+    }
+
+    fn on_refresh_all(&mut self, _: &RefreshAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.start_check_all_updates();
+        cx.notify();
+    }
+
+    fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let updates = self.update_count();
+        let is_max = window.is_maximized();
+        let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
+
+        div()
+            .id("shelf-titlebar")
+            .h(px(56.))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .bg(c(BG_DEEPEST))
+            .border_b_1()
+            .border_color(hairline_subtle())
+            .child(
+                // Unified draggable + double-click-to-maximize titlebar region
+                div()
+                    .id("titlebar-drag-zone")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                        if ev.click_count == 2 {
+                            platform::toggle_window_maximize(window);
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, |ev, window, cx| {
+                        window.show_window_menu(ev.position);
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h_full()
+                            .pl(px(20.))
+                            .gap(px(20.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(svg_icon("shelf-logo", 16., c(TEXT_PRIMARY)))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_PRIMARY))
+                                            .child("Shelf"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .h_full()
+                                    .gap(px(4.))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(self.render_nav_tab("Apps", Tab::Apps, None, cx))
+                                    .child(self.render_nav_tab(
+                                        "Updates",
+                                        Tab::Updates,
+                                        (updates > 0).then_some(updates),
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        // Center Search Field (36px height, fluid width, never pushes right controls off-screen)
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .px(px(16.))
+                            .h_full()
+                            .child(
+                                div()
+                                    .id("titlebar-search-box")
+                                    .w_full()
+                                    .max_w(px(360.))
+                                    .min_w(px(140.))
+                                    .h(px(36.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .rounded(px(8.))
+                                    .bg(c(BG_RAISED))
+                                    .border_1()
+                                    .border_color(if search_focused {
+                                        c_alpha(ACCENT_STEEL, 0.55)
+                                    } else {
+                                        hairline_default()
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(svg_icon("search", 16., c(TEXT_MUTED)))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.search_input)
+                                                .bordered(false)
+                                                .focus_bordered(false)
+                                                .appearance(false),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(keycap("Ctrl"))
+                                            .child(keycap("K")),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                // Right Toolbar + Windows Controls
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("btn-add-app")
+                            .h(px(32.))
+                            .px(px(12.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .bg(c(BG_RAISED))
+                            .border_1()
+                            .border_color(hairline_default())
+                            .shadow(top_highlight_shadow())
+                            .hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
+                            .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(TEXT_PRIMARY))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_add_app_modal(window, cx);
+                                cx.notify();
+                            }))
+                            .child(svg_icon("plus", 14., c(TEXT_SECONDARY)))
+                            .child("Add app"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-refresh")
+                            .size(px(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(c(BG_RAISED))
+                            .border_1()
+                            .border_color(hairline_default())
+                            .shadow(top_highlight_shadow())
+                            .hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
+                            .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.start_check_all_updates();
+                                cx.notify();
+                            }))
+                            .child(svg_icon(
+                                "refresh",
+                                14.,
+                                if self.checking_updates {
+                                    c(ACCENT_STEEL)
+                                } else {
+                                    c(TEXT_SECONDARY)
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn-settings")
+                            .size(px(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(c(BG_RAISED))
+                            .border_1()
+                            .border_color(hairline_default())
+                            .shadow(top_highlight_shadow())
+                            .hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
+                            .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.open_settings_modal(window, cx);
+                                cx.notify();
+                            }))
+                            .child(svg_icon("settings", 14., c(TEXT_SECONDARY))),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(20.))
+                            .mx(px(4.))
+                            .bg(hairline_subtle()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .h_full()
+                            .child(self.render_win_ctrl(
+                                "win-min",
+                                "window-minimize",
+                                WindowControlArea::Min,
+                                false,
+                            ))
+                            .child(self.render_win_ctrl(
+                                "win-max",
+                                if is_max {
+                                    "window-restore"
+                                } else {
+                                    "window-maximize"
+                                },
+                                WindowControlArea::Max,
+                                false,
+                            ))
+                            .child(self.render_win_ctrl(
+                                "win-close",
+                                "window-close",
+                                WindowControlArea::Close,
+                                true,
+                            )),
+                    ),
+            )
+    }
+
+    fn render_nav_tab(
+        &self,
+        label: &'static str,
+        tab: Tab,
+        badge: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.tab == tab;
+        div()
+            .id(SharedString::from(format!("tab-{label}")))
+            .h_full()
+            .px(px(12.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .border_b_2()
+            .border_color(if active {
+                c(TEXT_PRIMARY)
+            } else {
+                c_alpha(BG_DEEPEST, 0.0)
+            })
+            .text_size(px(14.))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                c(TEXT_PRIMARY)
+            } else {
+                c(TEXT_SECONDARY)
+            })
+            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.tab = tab;
+                app.open_menu_app = None;
+                cx.notify();
+            }))
+            .child(label)
+            .when_some(badge, |el, count| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded(px(99.))
+                                .bg(c(ACCENT_STEEL)),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(12.))
+                                .text_color(c(TEXT_SECONDARY))
+                                .child(count.to_string()),
+                        ),
+                )
+            })
+    }
+
+    fn render_win_ctrl(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        area: WindowControlArea,
+        is_close: bool,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .w(px(44.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .window_control_area(area)
+            .hover(move |s| {
+                if is_close {
+                    s.bg(c_alpha(SEMANTIC_NEGATIVE, 0.85))
+                } else {
+                    s.bg(c(BG_RAISED))
+                }
+            })
+            .child(svg_icon(icon, 12., c(TEXT_SECONDARY)))
+    }
+
+    fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let updates = self.update_count();
+        let mut category_pills = Vec::with_capacity(self.categories.len());
+        for cat in &self.categories {
+            category_pills.push(self.render_category_pill(Some(cat.clone()), cat.clone(), cx));
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(28.))
+            .pt(px(16.))
+            .pb(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.))
+                            .flex_wrap()
+                            .when(self.config.enable_community_apps, |el| {
+                                el.child(
+                                    // Source filter: All | Community | My Apps (32px tall, 8px outer radius -> 6px inner)
+                                    div()
+                                        .h(px(32.))
+                                        .p(px(2.))
+                                        .rounded(px(8.))
+                                        .bg(c(BG_DEEPEST))
+                                        .border_1()
+                                        .border_color(hairline_subtle())
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .child(self.render_source_pill("All", SourceFilter::All, cx))
+                                        .child(self.render_source_pill(
+                                            "Community",
+                                            SourceFilter::Community,
+                                            cx,
+                                        ))
+                                        .child(self.render_source_pill(
+                                            "My Apps",
+                                            SourceFilter::MyApps,
+                                            cx,
+                                        )),
+                                )
+                                .child(div().w(px(1.)).h(px(16.)).bg(hairline_subtle()))
+                            })
+                            .child(
+                                // Status filter: All | Installed | Updates
+                                div()
+                                    .h(px(32.))
+                                    .p(px(2.))
+                                    .rounded(px(8.))
+                                    .bg(c(BG_DEEPEST))
+                                    .border_1()
+                                    .border_color(hairline_subtle())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(self.render_status_pill("All", StatusFilter::All, cx))
+                                    .child(self.render_status_pill(
+                                        "Installed",
+                                        StatusFilter::Installed,
+                                        cx,
+                                    ))
+                                    .child(self.render_status_pill(
+                                        "Updates",
+                                        StatusFilter::Updates,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(updates > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-update-all")
+                                        .h(px(32.))
+                                        .px(px(12.))
+                                        .rounded(px(8.))
+                                        .bg(c(PRIMARY_BTN_BG))
+                                        .hover(|s| s.bg(c(PRIMARY_BTN_HOVER)))
+                                        .active(|s| s.bg(c(PRIMARY_BTN_ACTIVE)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(PRIMARY_BTN_TEXT))
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.start_update_all();
+                                            cx.notify();
+                                        }))
+                                        .child(svg_icon("arrow-up", 14., c(PRIMARY_BTN_TEXT)))
+                                        .child(format!("Update all ({updates})")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-sort")
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .rounded(px(8.))
+                                    .bg(c(BG_CARD))
+                                    .border_1()
+                                    .border_color(hairline_default())
+                                    .hover(|s| s.bg(c(BG_RAISED)).border_color(hairline_hover()))
+                                    .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.))
+                                    .text_color(c(TEXT_SECONDARY))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.sort_by = app.sort_by.next();
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Sort: {}", self.sort_by.label())),
+                            )
+                            .child(
+                                div()
+                                    .h(px(32.))
+                                    .p(px(2.))
+                                    .rounded(px(8.))
+                                    .bg(c(BG_DEEPEST))
+                                    .border_1()
+                                    .border_color(hairline_subtle())
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(self.render_view_toggle(ViewMode::Grid, "grid", cx))
+                                    .child(self.render_view_toggle(ViewMode::List, "list", cx)),
+                            ),
+                    ),
+            )
+            .when(!self.categories.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(self.render_category_pill(None, "All categories", cx))
+                        .children(category_pills),
+                )
+            })
+    }
+
+    fn render_source_pill(
+        &self,
+        label: &'static str,
+        filter: SourceFilter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.source_filter == filter;
+        div()
+            .id(SharedString::from(format!("source-{label}")))
+            .h(px(26.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .when(active, |s| {
+                s.bg(c(BG_RAISED))
+                    .shadow(top_highlight_shadow())
+            })
+            .text_size(px(12.))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                c(TEXT_PRIMARY)
+            } else {
+                c(TEXT_SECONDARY)
+            })
+            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.source_filter = filter;
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn render_status_pill(
+        &self,
+        label: &'static str,
+        filter: StatusFilter,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.status_filter == filter;
+        div()
+            .id(SharedString::from(format!("status-{label}")))
+            .h(px(26.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .when(active, |s| {
+                s.bg(c(BG_RAISED))
+                    .shadow(top_highlight_shadow())
+            })
+            .text_size(px(12.))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                c(TEXT_PRIMARY)
+            } else {
+                c(TEXT_SECONDARY)
+            })
+            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.status_filter = filter;
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn render_category_pill(
+        &self,
+        cat: Option<String>,
+        label: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.category_filter == cat;
+        let label_s: SharedString = label.into();
+        let id = SharedString::from(format!("cat-{label_s}"));
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(if active {
+                c(BG_RAISED)
+            } else {
+                c_alpha(BG_CARD, 0.0)
+            })
+            .border_1()
+            .border_color(if active {
+                hairline_default()
+            } else {
+                c_alpha(BG_CARD, 0.0)
+            })
+            .text_size(px(12.))
+            .font_weight(if active {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if active {
+                c(TEXT_PRIMARY)
+            } else {
+                c(TEXT_MUTED)
+            })
+            .hover(|s| s.bg(c_alpha(BG_RAISED, 0.6)).text_color(c(TEXT_PRIMARY)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.category_filter = cat.clone();
+                cx.notify();
+            }))
+            .child(label_s)
+            .into_any_element()
+    }
+
+    fn render_view_toggle(
+        &self,
+        mode: ViewMode,
+        icon: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.view_mode == mode;
+        div()
+            .id(SharedString::from(format!("view-{icon}")))
+            .size(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .when(active, |s| {
+                s.bg(c(BG_RAISED))
+                    .shadow(top_highlight_shadow())
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.view_mode = mode;
+                cx.notify();
+            }))
+            .child(svg_icon(
+                icon,
+                14.,
+                if active {
+                    c(TEXT_PRIMARY)
+                } else {
+                    c(TEXT_MUTED)
+                },
+            ))
+    }
+
+    fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let indices = self.filtered_app_indices(cx);
+        let width_px: f32 = window.viewport_size().width.into();
+        let cols = if width_px >= 1280.0 {
+            4
+        } else if width_px >= 920.0 {
+            3
+        } else {
+            2
+        };
+
+        if indices.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(svg_icon("shelf-logo", 32., c(TEXT_MUTED)))
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(TEXT_PRIMARY))
+                        .child(if self.tab == Tab::Updates {
+                            "All tools are up to date"
+                        } else if (!self.config.enable_community_apps
+                            || self.source_filter == SourceFilter::MyApps)
+                            && self.config.custom_apps.is_empty()
+                        {
+                            "No personal apps yet"
+                        } else {
+                            "No matching tools"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(c(TEXT_SECONDARY))
+                        .child(if self.tab == Tab::Updates {
+                            "Refresh to check GitHub Releases again"
+                        } else if (!self.config.enable_community_apps
+                            || self.source_filter == SourceFilter::MyApps)
+                            && self.config.custom_apps.is_empty()
+                        {
+                            "Click Add app to track any GitHub repository locally"
+                        } else {
+                            "Clear the search filter or add a repository"
+                        }),
+                )
+                .into_any_element();
+        }
+
+        let mut body = div()
+            .id("apps-scroll-area")
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .px(px(28.))
+            .pb(px(24.))
+            .flex()
+            .flex_col()
+            .gap(if self.view_mode == ViewMode::Grid {
+                px(16.)
+            } else {
+                px(8.)
+            });
+
+        match self.view_mode {
+            ViewMode::Grid => {
+                for row_indices in indices.chunks(cols) {
+                    let mut row = div().w_full().min_w_0().flex().flex_row().gap(px(16.));
+                    for &app_idx in row_indices {
+                        let app = &self.apps[app_idx];
+                        let card_el = card::render_grid_card(self, app, cx);
+                        row = row.child(div().flex_1().min_w_0().child(card_el));
+                    }
+                    for _ in row_indices.len()..cols {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    body = body.child(row);
+                }
+            }
+            ViewMode::List => {
+                for &app_idx in &indices {
+                    let app = &self.apps[app_idx];
+                    let row_el = card::render_list_row(self, app, cx);
+                    body = body.child(row_el);
+                }
+            }
+        }
+
+        body.into_any_element()
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let updates = self.update_count();
+        let installed_count = self.state.installed.len();
+
+        let (dot_color, status_text) = if self.checking_updates || self.syncing_catalog {
+            (c(ACCENT_STEEL), "Checking for updates".to_string())
+        } else if !self.active_jobs.is_empty() {
+            let n = self.active_jobs.len();
+            let noun = if n == 1 { "task" } else { "tasks" };
+            (c(ACCENT_STEEL), format!("{n} {noun} running"))
+        } else if updates > 0 {
+            let noun = if updates == 1 { "update" } else { "updates" };
+            (c(ACCENT_STEEL), format!("{updates} {noun} available"))
+        } else {
+            let n = self.apps.len();
+            let noun = if n == 1 { "app" } else { "apps" };
+            (c(SEMANTIC_POSITIVE), format!("All {n} {noun} up to date"))
+        };
+
+        div()
+            .h(px(32.))
+            .w_full()
+            .px(px(20.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .bg(c(BG_DEEPEST))
+            .border_t_1()
+            .border_color(hairline_subtle())
+            .text_size(px(12.))
+            .text_color(c(TEXT_MUTED))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().size(px(6.)).rounded(px(99.)).bg(dot_color))
+                            .child(
+                                div()
+                                    .text_color(if updates > 0 {
+                                        c(TEXT_SECONDARY)
+                                    } else {
+                                        c(TEXT_MUTED)
+                                    })
+                                    .child(status_text),
+                            ),
+                    )
+                    .when_some(self.shelf_update.as_ref(), |el, rel| {
+                        let ver = rel.version.clone();
+                        el.child(
+                            div()
+                                .id("btn-shelf-self-update")
+                                .h(px(22.))
+                                .px(px(8.))
+                                .rounded(px(4.))
+                                .bg(c_alpha(SEMANTIC_POSITIVE, 0.14))
+                                .border_1()
+                                .border_color(c_alpha(SEMANTIC_POSITIVE, 0.35))
+                                .flex()
+                                .items_center()
+                                .font_family(FONT_MONO)
+                                .text_size(px(11.))
+                                .text_color(c(SEMANTIC_POSITIVE))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.start_apply_shelf_update();
+                                    cx.notify();
+                                }))
+                                .child(match &self.shelf_updating {
+                                    Some(p) => p.message.clone(),
+                                    None => format!("Shelf {ver} available — Update"),
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .font_family(FONT_MONO)
+                    .child(format!(
+                        "{installed_count} installed · {}",
+                        format_bytes(self.managed_disk_bytes)
+                    ))
+                    .child(div().w(px(1.)).h(px(12.)).bg(hairline_subtle()))
+                    .child(
+                        div()
+                            .id("status-github")
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                            .on_click(|_, _, _| {
+                                let _ = platform::open_url("https://github.com/devDocs404/Shelf");
+                            })
+                            .child(svg_icon("github", 14., c(TEXT_MUTED))),
+                    )
+                    .child(format!("Shelf {}", self_update::current_version())),
+            )
+    }
+
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?;
+        let dot_col = if toast.is_error {
+            c(SEMANTIC_NEGATIVE)
+        } else {
+            c(SEMANTIC_POSITIVE)
+        };
+        let border_col = if toast.is_error {
+            c_alpha(SEMANTIC_NEGATIVE, 0.35)
+        } else {
+            hairline_default()
+        };
+
+        let box_el = div()
+            .absolute()
+            .right(px(24.))
+            .bottom(px(40.))
+            .max_w(px(400.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(c(BG_CARD))
+            .border_1()
+            .border_color(border_col)
+            .shadow(floating_shadow())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(div().size(px(6.)).rounded(px(99.)).bg(dot_col).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(12.))
+                    .text_color(c(TEXT_PRIMARY))
+                    .child(toast.message.clone()),
+            )
+            .child(
+                div()
+                    .id("toast-close")
+                    .size(px(20.))
+                    .rounded(px(4.))
+                    .hover(|s| s.bg(c(BG_RAISED)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.toast = None;
+                        cx.notify();
+                    }))
+                    .child(svg_icon("x", 12., c(TEXT_MUTED))),
+            );
+
+        Some(box_el.into_any_element())
+    }
+}
+
+impl Render for ShelfApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.chrome_applied {
+            platform::apply_dark_window_chrome(window);
+            self.chrome_applied = true;
+        }
+
+        div()
+            .id("shelf-root")
+            .key_context("ShelfRoot")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(Self::on_refresh_all))
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .font_family(FONT_UI)
+            .bg(c(BG_PAGE))
+            .text_color(c(TEXT_PRIMARY))
+            .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
+                if app.open_menu_app.is_some() {
+                    app.open_menu_app = None;
+                    cx.notify();
+                }
+            }))
+            .child(self.render_titlebar(window, cx))
+            .child(self.render_filter_bar(cx))
+            .child(self.render_content(window, cx))
+            .child(self.render_status_bar(cx))
+            .children(self.render_toast(cx))
+            .children(modals::render_modal(self, window, cx))
+    }
+}

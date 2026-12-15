@@ -1,0 +1,307 @@
+{
+  "version": 1,
+  "name": "Shelf Community Catalog",
+  "apps": [
+    {
+      "id": "clip",
+      "name": "Clip",
+      "accent_split": 0,
+      "tagline": "Native Windows clipboard optimizer",
+      "author": "devDocs404",
+      "category": "Utilities",
+      "accent": "#D95136",
+      "icon_url": "https://raw.githubusercontent.com/devDocs404/Clip/main/assets/clip-256.png",
+      "homepage": "https://github.com/devDocs404/Clip",
+      "source": {
+        "type": "github_release",
+        "repo": "devDocs404/Clip",
+        "asset_patterns": [
+          "*windows*x86_64*.exe",
+          "*x64*.exe"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*setup*",
+          "*.sha256"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksums*"
+        ],
+        "executable": "clip.exe",
+        "install_kind": "auto"
+      }
+    },
+    {
+      "id": "notepad",
+      "name": "Notepad",
+      "accent_split": 0,
+      "tagline": "Native Rust notepad with dark mode and Markdown preview",
+      "author": "devDocs404",
+      "category": "Editors",
+      "accent": "#E89B12",
+      "icon_url": "https://raw.githubusercontent.com/devDocs404/Notepad/main/docs/icon.png",
+      "homepage": "https://github.com/devDocs404/Notepad",
+      "source": {
+        "type": "github_release",
+        "repo": "devDocs404/Notepad",
+        "asset_patterns": [
+          "*portable.zip",
+          "*setup.exe"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*.sha256"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksums*"
+        ],
+        "executable": "Notepad.exe",
+        "install_kind": "auto"
+      }
+    },
+    {
+      "id": "forma",
+      "name": "Forma",
+      "accent_split": 0,
+      "tagline": "Lightweight 3D model and printing cost manager",
+      "author": "devDocs404",
+      "category": "Design",
+      "accent": "#34D399",
+      "icon_url": "https://raw.githubusercontent.com/devDocs404/Forma/main/src-tauri/icons/128x128.png",
+      "homepage": "https://github.com/devDocs404/Forma",
+      "source": {
+        "type": "github_release",
+        "repo": "devDocs404/Forma",
+        "asset_patterns": [
+          "*x64-setup.exe",
+          "*.msi"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*.sig",
+          "*.json"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksums*"
+        ],
+        "executable": "forma.exe",
+        "install_kind": "nsis_installer"
+      }
+    },
+    {
+      "id": "calculator",
+      "name": "Calculator",
+      "accent_split": 0,
+      "tagline": "Offline desktop calculator and Math notes built in GPUI",
+      "author": "devDocs404",
+      "category": "Utilities",
+      "accent": "#0E94B4",
+      "icon_url": "https://raw.githubusercontent.com/devDocs404/Calculator/main/assets/calculator.png",
+      "homepage": "https://github.com/devDocs404/Calculator",
+      "source": {
+        "type": "github_release",
+        "repo": "devDocs404/Calculator",
+        "asset_patterns": [
+          "*windows*x86_64*.zip",
+          "*windows*x86_64*.exe",
+          "*x86_64-setup.exe"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*ARM64*",
+          "*.sha256"
+        ],
+        "checksum_patterns": [
+          "*checksum*",
+          "*.sha256"
+        ],
+        "executable": "calculator.exe",
+        "install_kind": "auto"
+      }
+    },
+    {
+      "id": "powertoys",
+      "name": "PowerToys",
+      "accent_split": 5,
+      "tagline": "Windows system utilities for power users",
+      "author": "microsoft",
+      "category": "Utilities",
+      "accent": "#58A6FF",
+      "icon_url": "https://raw.githubusercontent.com/microsoft/PowerToys/main/src/runner/svgs/icon.ico",
+      "homepage": "https://learn.microsoft.com/windows/powertoys/",
+      "source": {
+        "type": "github_release",
+        "repo": "microsoft/PowerToys",
+        "asset_patterns": [
+          "PowerToysUserSetup*x64.exe",
+          "PowerToysSetup*x64.exe"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*ARM64*",
+          "*.zip",
+          "*.sha256"
+        ],
+        "checksum_patterns": [
+          "*checksum*",
+          "*.sha256"
+        ],
+        "executable": "PowerToys.exe",
+        "install_kind": "nsis_installer"
+      }
+    },
+    {
+      "id": "flow-launcher",
+      "name": "Flow Launcher",
+      "accent_split": 4,
+      "tagline": "Keyboard-driven quick file and app launcher for Windows",
+      "author": "Flow-Launcher",
+      "category": "Productivity",
+      "accent": "#38BDF8",
+      "icon_url": "https://raw.githubusercontent.com/Flow-Launcher/Flow.Launcher/dev/Flow.Launcher/Images/app.png",
+      "homepage": "https://www.flowlauncher.com",
+      "source": {
+        "type": "github_release",
+        "repo": "Flow-Launcher/Flow.Launcher",
+        "asset_patterns": [
+          "*Portable*.zip",
+          "*Setup.exe"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*.nupkg",
+          "*.sha256"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksum*"
+        ],
+        "executable": "Flow.Launcher.exe",
+        "install_kind": "auto"
+      }
+    },
+    {
+      "id": "sharex",
+      "name": "ShareX",
+      "accent_split": 5,
+      "tagline": "Screen capture, file sharing, and productivity suite",
+      "author": "ShareX",
+      "category": "Capture",
+      "accent": "#58A6FF",
+      "icon_url": "https://raw.githubusercontent.com/ShareX/ShareX/master/ShareX/Resources/ShareX_Logo.png",
+      "homepage": "https://getsharex.com",
+      "source": {
+        "type": "github_release",
+        "repo": "ShareX/ShareX",
+        "asset_patterns": [
+          "*portable.zip",
+          "*setup.exe"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*.sha256"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksum*"
+        ],
+        "executable": "ShareX.exe",
+        "install_kind": "auto"
+      }
+    },
+    {
+      "id": "localsend",
+      "name": "LocalSend",
+      "accent_split": 5,
+      "tagline": "Share files across local devices without internet",
+      "author": "localsend",
+      "category": "Networking",
+      "accent": "#4CC38A",
+      "icon_url": "https://raw.githubusercontent.com/localsend/localsend/main/app/assets/img/logo-512.png",
+      "homepage": "https://localsend.org",
+      "source": {
+        "type": "github_release",
+        "repo": "localsend/localsend",
+        "asset_patterns": [
+          "*windows-x86-64.zip",
+          "*windows-x86-64.exe"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*arm-64*",
+          "*appx*",
+          "*msix*"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksum*"
+        ],
+        "executable": "localsend_app.exe",
+        "install_kind": "auto"
+      }
+    },
+    {
+      "id": "quicklook",
+      "name": "QuickLook",
+      "accent_split": 5,
+      "tagline": "Instant spacebar file preview in Windows Explorer",
+      "author": "QL-Win",
+      "category": "Utilities",
+      "accent": "#A78BFA",
+      "icon_url": "https://raw.githubusercontent.com/QL-Win/QuickLook/master/QuickLook/Resources/app.png",
+      "homepage": "https://github.com/QL-Win/QuickLook",
+      "source": {
+        "type": "github_release",
+        "repo": "QL-Win/QuickLook",
+        "asset_patterns": [
+          "QuickLook-*.zip",
+          "QuickLook-*.msi"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*.appx*",
+          "*.msix*"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksum*"
+        ],
+        "executable": "QuickLook.exe",
+        "install_kind": "auto"
+      }
+    },
+    {
+      "id": "alacritty",
+      "name": "Alacritty",
+      "accent_split": 0,
+      "tagline": "GPU-accelerated cross-platform terminal emulator",
+      "author": "alacritty",
+      "category": "Terminal",
+      "accent": "#F59E0B",
+      "icon_url": "https://raw.githubusercontent.com/alacritty/alacritty/master/extra/logo/alacritty-term.png",
+      "homepage": "https://alacritty.org",
+      "source": {
+        "type": "github_release",
+        "repo": "alacritty/alacritty",
+        "asset_patterns": [
+          "*portable.exe",
+          "*-installer.msi"
+        ],
+        "exclude_patterns": [
+          "*arm64*",
+          "*.tar.gz",
+          "*.sha256"
+        ],
+        "checksum_patterns": [
+          "*.sha256",
+          "*checksum*"
+        ],
+        "executable": "alacritty.exe",
+        "install_kind": "auto"
+      }
+    }
+  ]
+}

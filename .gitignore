@@ -1,0 +1,14 @@
+/target
+*.old
+*.new
+*.dpapi
+config.json
+state.json
+.shelf-data/
+cache/
+.env
+*.log
+*.key
+*.pem
+.DS_Store
+Thumbs.db

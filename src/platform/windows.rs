@@ -1,0 +1,538 @@
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LocalFree},
+    Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute,
+    },
+    Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    },
+    System::{
+        Registry::{
+            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+        },
+        Threading::CreateMutexW,
+    },
+    UI::WindowsAndMessaging::{
+        FindWindowW, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        ShowWindowAsync,
+    },
+};
+
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallEntry {
+    pub key_name: String,
+    pub display_name: String,
+    pub install_location: Option<PathBuf>,
+    pub display_icon: Option<PathBuf>,
+    pub uninstall_string: Option<String>,
+    pub quiet_uninstall_string: Option<String>,
+}
+
+/// Holds the named single-instance Win32 mutex for the lifetime of the process.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+/// Acquires `Local\ShelfLauncher_SingleInstance`. Returns `Ok(None)` if another instance
+/// is already running (after attempting to focus its window).
+pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>, String> {
+    let name = to_wide_nul("Local\\ShelfLauncher_SingleInstance");
+    // SAFETY: `name` is a valid NUL-terminated UTF-16 string.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err("Failed to create single-instance mutex".into());
+    }
+
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        focus_existing_shelf_window();
+        return Ok(None);
+    }
+
+    Ok(Some(SingleInstanceGuard(handle)))
+}
+
+fn focus_existing_shelf_window() {
+    let title = to_wide_nul("Shelf");
+    // SAFETY: `title` is a valid NUL-terminated UTF-16 string.
+    let hwnd: HWND = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// Applies Win11 DWM dark mode, caption, text, and subtle border colors matching ArtCraft.
+pub fn apply_dark_window_chrome(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+
+    let colorref = |r: u32, g: u32, b: u32| -> u32 { r | (g << 8) | (b << 16) };
+    let dark_mode: i32 = 1;
+    let caption = colorref(0x0F, 0x0F, 0x10);
+    let title_text = colorref(0xED, 0xED, 0xED);
+    let border_color = colorref(0x26, 0x26, 0x29);
+
+    // SAFETY: `hwnd` is a valid Win32 window handle and pointers match 4-byte attribute values.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR as u32,
+            (&caption as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR as u32,
+            (&title_text as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&border_color as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+pub fn start_menu_shelf_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| {
+        b.data_dir()
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Shelf")
+    })
+}
+
+pub fn desktop_dir() -> Option<PathBuf> {
+    directories::UserDirs::new().and_then(|u| u.desktop_dir().map(PathBuf::from))
+}
+
+pub fn create_shortcut(
+    target_exe: &Path,
+    shortcut_path: &Path,
+    description: &str,
+) -> Result<(), String> {
+    if let Some(parent) = shortcut_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating shortcut directory {}: {e}", parent.display()))?;
+    }
+
+    let mut link = mslnk::ShellLink::new(target_exe)
+        .map_err(|e| format!("Failed preparing shortcut for {}: {e}", target_exe.display()))?;
+    if !description.is_empty() {
+        link.set_name(Some(description.to_string()));
+    }
+    if let Some(work_dir) = target_exe.parent() {
+        link.set_working_dir(work_dir.to_str().map(str::to_string));
+    }
+    link.create_lnk(shortcut_path)
+        .map_err(|e| format!("Failed writing shortcut {}: {e}", shortcut_path.display()))
+}
+
+pub fn remove_shortcut(shortcut_path: &Path) {
+    let _ = fs::remove_file(shortcut_path);
+}
+
+/// Toggles maximize/restore on Windows using `IsZoomed` so double-clicking the titlebar restores cleanly.
+pub fn toggle_window_maximize(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+    // SAFETY: `hwnd` is a valid Win32 window handle obtained from GPUI's window handle.
+    unsafe {
+        let cmd = if IsZoomed(hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        ShowWindowAsync(hwnd, cmd);
+    }
+}
+
+const DPAPI_ENTROPY: &[u8] = b"ShelfLauncher-DPAPI-v1";
+
+/// Encrypts sensitive UTF-8 text (e.g. an optional GitHub token) scoped to the current Windows user via DPAPI.
+pub fn protect_secret(plaintext: &str) -> Result<Vec<u8>, String> {
+    let mut input_bytes = plaintext.as_bytes().to_vec();
+    let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(input_bytes.len()).map_err(|_| "Secret is too large".to_string())?,
+        pbData: if input_bytes.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            input_bytes.as_mut_ptr()
+        },
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+
+    // SAFETY: All input blobs point to valid buffers for the duration of `CryptProtectData`,
+    // and any returned `out_blob.pbData` is freed via `LocalFree`.
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            std::ptr::null(),
+            &entropy_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err("Failed to encrypt secret with Windows DPAPI".into());
+    }
+
+    let encrypted = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let vec = slice.to_vec();
+        LocalFree(out_blob.pbData.cast());
+        vec
+    };
+    Ok(encrypted)
+}
+
+/// Decrypts a blob produced by [`protect_secret`] for the current Windows user.
+pub fn unprotect_secret(blob: &[u8]) -> Result<String, String> {
+    if blob.is_empty() {
+        return Ok(String::new());
+    }
+    let mut in_bytes = blob.to_vec();
+    let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(in_bytes.len())
+            .map_err(|_| "Encrypted secret blob is too large".to_string())?,
+        pbData: in_bytes.as_mut_ptr(),
+    };
+    let entropy_blob = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+
+    // SAFETY: All input blobs point to valid buffers for the duration of `CryptUnprotectData`,
+    // and any returned `out_blob.pbData` is freed via `LocalFree`.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            std::ptr::null_mut(),
+            &entropy_blob,
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pbData.is_null() {
+        return Err("Failed to decrypt secret with Windows DPAPI".into());
+    }
+
+    let plain_bytes = unsafe {
+        let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+        let vec = slice.to_vec();
+        LocalFree(out_blob.pbData.cast());
+        vec
+    };
+    String::from_utf8(plain_bytes).map_err(|_| "Decrypted secret was not valid UTF-8".into())
+}
+
+/// Captures installed programs from HKCU & HKLM Uninstall keys (including WOW6432Node).
+pub fn snapshot_uninstall_registry() -> BTreeMap<String, UninstallEntry> {
+    let mut map = BTreeMap::new();
+    let locations: &[(HKEY, &str, &str)] = &[
+        (
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKCU",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKLM",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            "HKLM32",
+        ),
+    ];
+
+    for &(root, subkey, scope) in locations {
+        collect_uninstall_subkey(root, subkey, scope, &mut map);
+    }
+    map
+}
+
+pub fn diff_uninstall_registry(
+    before: &BTreeMap<String, UninstallEntry>,
+    after: &BTreeMap<String, UninstallEntry>,
+) -> Option<UninstallEntry> {
+    after
+        .iter()
+        .find(|(k, _)| !before.contains_key(*k))
+        .map(|(_, v)| v.clone())
+}
+
+fn collect_uninstall_subkey(
+    root: HKEY,
+    subkey: &str,
+    scope: &str,
+    out: &mut BTreeMap<String, UninstallEntry>,
+) {
+    let wide = to_wide_nul(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != 0 {
+        return;
+    }
+
+    let mut index: u32 = 0;
+    let mut name_buf = [0u16; 256];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let res = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if res != 0 {
+            break;
+        }
+        index += 1;
+
+        let child_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        let child_path = format!(r"{subkey}\{child_name}");
+        if let Some(entry) = read_uninstall_entry(root, &child_path, &format!("{scope}\\{child_name}")) {
+            out.insert(entry.key_name.clone(), entry);
+        }
+    }
+
+    unsafe {
+        RegCloseKey(hkey);
+    }
+}
+
+fn read_uninstall_entry(root: HKEY, subkey: &str, key_name: &str) -> Option<UninstallEntry> {
+    let wide = to_wide_nul(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(root, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != 0 {
+        return None;
+    }
+
+    let display_name = read_reg_string(hkey, "DisplayName").unwrap_or_default();
+    let install_location = read_reg_string(hkey, "InstallLocation")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim().trim_matches('"')));
+    let display_icon = read_reg_string(hkey, "DisplayIcon")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let clean = s.split(',').next().unwrap_or(&s).trim().trim_matches('"');
+            PathBuf::from(clean)
+        });
+    let uninstall_string = read_reg_string(hkey, "UninstallString");
+    let quiet_uninstall_string = read_reg_string(hkey, "QuietUninstallString");
+
+    unsafe {
+        RegCloseKey(hkey);
+    }
+
+    if display_name.is_empty() && uninstall_string.is_none() && quiet_uninstall_string.is_none() {
+        return None;
+    }
+
+    Some(UninstallEntry {
+        key_name: key_name.to_string(),
+        display_name,
+        install_location,
+        display_icon,
+        uninstall_string,
+        quiet_uninstall_string,
+    })
+}
+
+fn read_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
+    let wide_name = to_wide_nul(value_name);
+    let mut reg_type: u32 = 0;
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wide_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status != 0 || size == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wide_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+pub fn launch_executable(exe_path: &Path, work_dir: &Path) -> Result<u32, String> {
+    if !exe_path.exists() {
+        return Err(format!("Executable not found: {}", exe_path.display()));
+    }
+    let dir = if work_dir.exists() {
+        work_dir
+    } else {
+        exe_path.parent().unwrap_or_else(|| Path::new("."))
+    };
+    let child = Command::new(exe_path)
+        .current_dir(dir)
+        .creation_flags(DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("Failed to launch {}: {e}", exe_path.display()))?;
+    Ok(child.id())
+}
+
+pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
+    let target = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    Command::new("explorer.exe")
+        .arg(target)
+        .spawn()
+        .map_err(|e| format!("Failed to open Explorer for {}: {e}", target.display()))?;
+    Ok(())
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to open URL {url}: {e}"))?;
+    Ok(())
+}
+
+pub fn run_silent_command(cmd_line: &str) -> Result<(), String> {
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        return Err("Empty uninstall command".into());
+    }
+
+    let (exe, args) = split_command_line(trimmed);
+    let status = Command::new(&exe)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Failed running {exe}: {e}"))?;
+
+    if !status.success() {
+        return Err(format!(
+            "Command `{exe}` exited with status {}",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    Ok(())
+}
+
+fn split_command_line(cmd: &str) -> (String, Vec<String>) {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(end_quote) = rest.find('"')
+    {
+        let exe = rest[..end_quote].to_string();
+        let tail = rest[end_quote + 1..].trim();
+        let args = tail.split_whitespace().map(str::to_string).collect();
+        return (exe, args);
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let exe = parts.next().unwrap_or_default().to_string();
+    let args = parts.map(str::to_string).collect();
+    (exe, args)
+}

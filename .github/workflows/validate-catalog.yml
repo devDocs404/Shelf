@@ -1,0 +1,48 @@
+name: Validate Community Catalog
+
+on:
+  pull_request:
+    paths:
+      - 'catalog/community.json'
+      - 'catalog/schema.json'
+  push:
+    branches: [main]
+    paths:
+      - 'catalog/community.json'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate community.json structure and rules
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python3 - <<'PY'
+          import json, re
+
+          with open("catalog/community.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          assert isinstance(data.get("version"), int) and data["version"] >= 1, "Invalid version"
+          assert isinstance(data.get("name"), str) and data["name"].strip(), "Invalid name"
+          apps = data.get("apps")
+          assert isinstance(apps, list) and len(apps) > 0, "apps must be a non-empty list"
+
+          seen_ids = set()
+          for app in apps:
+              app_id = app["id"]
+              assert re.match(r"^[a-z0-9-]+$", app_id), f"Invalid app id: {app_id}"
+              assert app_id not in seen_ids, f"Duplicate app id: {app_id}"
+              seen_ids.add(app_id)
+              assert not app.get("user_added", False), f"Community app {app_id} must not set user_added=true"
+              assert re.match(r"^#[0-9A-Fa-f]{6}$", app["accent"]), f"Invalid accent hex on {app_id}"
+              src = app["source"]
+              assert src["type"] == "github_release", f"Unsupported source type on {app_id}"
+              assert re.match(r"^[^/\s]+/[^/\s]+$", src["repo"]), f"Invalid repo slug on {app_id}"
+
+          print(f"Validated {len(apps)} community catalog entries cleanly.")
+          PY
