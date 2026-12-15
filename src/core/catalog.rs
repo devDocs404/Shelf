@@ -125,7 +125,7 @@ mod tests {
         let ids: Vec<&str> = cat.apps.iter().map(|a| a.id.as_str()).collect();
         assert!(ids.contains(&"clip"));
         assert!(ids.contains(&"notepad"));
-        assert!(ids.contains(&"forma"));
+        assert!(ids.contains(&"bench"));
         assert!(ids.contains(&"calculator"));
         assert!(ids.contains(&"powertoys"));
         assert!(cat.apps.iter().all(|a| !a.user_added));
@@ -140,12 +140,12 @@ mod tests {
             apps: vec![sample_app("newtool", "NewTool")],
         };
         let custom = vec![sample_app("custom1", "CustomApp")];
-        let hidden = vec!["forma".to_string()];
+        let hidden = vec!["bench".to_string()];
 
         let merged = merge_catalogs(base, Some(remote), &custom, &hidden, true);
         assert!(merged.iter().any(|a| a.id == "newtool"));
         assert!(merged.iter().any(|a| a.id == "custom1" && a.user_added));
-        assert!(!merged.iter().any(|a| a.id == "forma"));
+        assert!(!merged.iter().any(|a| a.id == "bench"));
     }
 
     #[test]

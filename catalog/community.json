@@ -62,18 +62,18 @@
       }
     },
     {
-      "id": "forma",
-      "name": "Forma",
+      "id": "bench",
+      "name": "Bench",
       "accent_split": 0,
-      "tagline": "Lightweight 3D model and printing cost manager",
+      "tagline": "Offline-first 3D print cost manager, quotes, and electronics BOM hub",
       "author": "devDocs404",
       "category": "Design",
-      "accent": "#34D399",
-      "icon_url": "https://raw.githubusercontent.com/devDocs404/Forma/main/src-tauri/icons/128x128.png",
-      "homepage": "https://github.com/devDocs404/Forma",
+      "accent": "#5D459B",
+      "icon_url": "https://raw.githubusercontent.com/devDocs404/Bench/main/src-tauri/icons/128x128.png",
+      "homepage": "https://github.com/devDocs404/Bench",
       "source": {
         "type": "github_release",
-        "repo": "devDocs404/Forma",
+        "repo": "devDocs404/Bench",
         "asset_patterns": [
           "*x64-setup.exe",
           "*.msi"
@@ -87,7 +87,7 @@
           "*.sha256",
           "*checksums*"
         ],
-        "executable": "forma.exe",
+        "executable": "bench.exe",
         "install_kind": "nsis_installer"
       }
     },
