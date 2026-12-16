@@ -1118,6 +1118,11 @@ fn render_add_app_modal(draft: &AddAppDraft, cx: &mut Context<ShelfApp>) -> AnyE
                     }
                 })
                 .unwrap_or_else(|| "—".into());
+            let icon_status = if pa.icon_url.is_some() {
+                ("Auto-detected", c(SEMANTIC_POSITIVE))
+            } else {
+                ("Monogram fallback", c(TEXT_MUTED))
+            };
             el.child(
                 div()
                     .p(px(12.))
@@ -1136,7 +1141,8 @@ fn render_add_app_modal(draft: &AddAppDraft, cx: &mut Context<ShelfApp>) -> AnyE
                     ))
                     .child(meta_kv("Repository stats", stars_lang, c(TEXT_SECONDARY)))
                     .child(meta_kv("Latest version", ver, c(SEMANTIC_POSITIVE)))
-                    .child(meta_kv("Asset", asset_desc, c(TEXT_SECONDARY))),
+                    .child(meta_kv("Asset", asset_desc, c(TEXT_SECONDARY)))
+                    .child(meta_kv("Icon", icon_status.0.to_string(), icon_status.1)),
             )
         })
         .child(
@@ -1170,6 +1176,14 @@ fn render_add_app_modal(draft: &AddAppDraft, cx: &mut Context<ShelfApp>) -> AnyE
                 .gap(px(8.))
                 .child(field_label("Tagline"))
                 .child(input_box(&draft.tagline_input)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(field_label("Icon URL (optional)"))
+                .child(input_box(&draft.icon_url_input)),
         )
         .child(
             div()
@@ -1241,6 +1255,12 @@ fn render_add_app_modal(draft: &AddAppDraft, cx: &mut Context<ShelfApp>) -> AnyE
                                 if !cat_ov.is_empty() {
                                     app.category = cat_ov;
                                 }
+                                let icon_ov = d.icon_url_input.read(cx).value().trim().to_string();
+                                app.icon_url = if icon_ov.is_empty() {
+                                    None
+                                } else {
+                                    Some(icon_ov)
+                                };
                                 app.accent = d.accent.clone();
                                 app.user_added = true;
                                 (app, d.probed_release.clone(), d.probed_meta.clone())
@@ -1263,6 +1283,7 @@ fn render_add_app_modal(draft: &AddAppDraft, cx: &mut Context<ShelfApp>) -> AnyE
                         s.config.custom_apps.push(new_app.clone());
                         let _ = storage::save_config(&s.paths, &s.config);
                         s.rebuild_merged_apps();
+                        s.spawn_icon_fetches();
                         s.modal = ModalState::None;
                         s.set_toast(format!("Added {} to My Apps", new_app.name), false);
                         cx.notify();

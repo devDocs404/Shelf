@@ -4,33 +4,105 @@ use gpui::{
 };
 use gpui_component::Theme;
 
-// Graphite neutral ramp (unslop dark tokens)
-pub const BG_DEEPEST: u32 = 0x0F0F10;
-pub const BG_PAGE: u32 = 0x141415;
-pub const BG_CARD: u32 = 0x19191B;
-pub const BG_CARD_HOVER: u32 = 0x1F1F22;
-pub const BG_RAISED: u32 = 0x232325;
-pub const BG_RAISED_HOVER: u32 = 0x2B2B2E;
-pub const BG_RAISED_ACTIVE: u32 = 0x1D1D20;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use suite_tokens::{App as SuiteApp, Mode as SuiteMode, palette as suite_palette};
 
-pub const TEXT_PRIMARY: u32 = 0xEDEDED;
-pub const TEXT_SECONDARY: u32 = 0xA1A1A6;
-pub const TEXT_MUTED: u32 = 0x85858B;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorToken(u8);
 
-// Primary action on dark theme: crisp off-white from ramp with dark ink
-pub const PRIMARY_BTN_BG: u32 = 0xEDEDED;
-pub const PRIMARY_BTN_HOVER: u32 = 0xFFFFFF;
-pub const PRIMARY_BTN_ACTIVE: u32 = 0xD4D4D8;
-pub const PRIMARY_BTN_TEXT: u32 = 0x0F0F10;
+pub const BG_DEEPEST: ColorToken = ColorToken(0);
+pub const BG_PAGE: ColorToken = ColorToken(1);
+pub const BG_CARD: ColorToken = ColorToken(2);
+pub const BG_CARD_HOVER: ColorToken = ColorToken(3);
+pub const BG_RAISED: ColorToken = ColorToken(4);
+pub const BG_RAISED_HOVER: ColorToken = ColorToken(5);
+pub const BG_RAISED_ACTIVE: ColorToken = ColorToken(6);
 
-// One disciplined chrome accent (steel blue)
-pub const ACCENT_STEEL: u32 = 0x58A6FF;
-// Warm gold reserved exclusively for GitHub star counts inside the Details content moment
-pub const ACCENT_STAR: u32 = 0xE3B341;
+pub const TEXT_PRIMARY: ColorToken = ColorToken(7);
+pub const TEXT_SECONDARY: ColorToken = ColorToken(8);
+pub const TEXT_MUTED: ColorToken = ColorToken(9);
 
-// Toned semantic colors
-pub const SEMANTIC_POSITIVE: u32 = 0x4CC38A;
-pub const SEMANTIC_NEGATIVE: u32 = 0xE5484D;
+pub const PRIMARY_BTN_BG: ColorToken = ColorToken(10);
+pub const PRIMARY_BTN_HOVER: ColorToken = ColorToken(11);
+pub const PRIMARY_BTN_ACTIVE: ColorToken = ColorToken(12);
+pub const PRIMARY_BTN_TEXT: ColorToken = ColorToken(13);
+
+pub const ACCENT_STEEL: ColorToken = ColorToken(14);
+pub const ACCENT_STAR: ColorToken = ColorToken(15);
+
+pub const SEMANTIC_POSITIVE: ColorToken = ColorToken(16);
+pub const SEMANTIC_NEGATIVE: ColorToken = ColorToken(17);
+
+static LIGHT_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_light() -> bool {
+    LIGHT_MODE.load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+pub fn detect_system_light_theme() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    rc == 0 && data != 0
+}
+
+#[cfg(not(windows))]
+pub fn detect_system_light_theme() -> bool {
+    false
+}
+
+/// Refreshes cached OS light/dark state; returns `true` if the mode changed.
+pub fn refresh_system_theme() -> bool {
+    let next = detect_system_light_theme();
+    LIGHT_MODE.swap(next, Ordering::Relaxed) != next
+}
+
+pub fn active_palette() -> suite_tokens::Palette {
+    let mode = if is_light() {
+        SuiteMode::Light
+    } else {
+        SuiteMode::Dark
+    };
+    suite_palette(SuiteApp::Shelf, mode)
+}
+
+fn token_hex(tok: ColorToken, p: &suite_tokens::Palette) -> u32 {
+    match tok.0 {
+        0 | 1 => p.bg,
+        2 | 6 => p.surface,
+        3 | 4 => p.surface_2,
+        5 => p.surface_3,
+        7 => p.text,
+        8 => p.text_2,
+        9 => p.text_3,
+        10 => p.accent_fill,
+        11 => p.accent_text,
+        12 => p.accent,
+        13 => p.on_accent,
+        14 => p.accent_text,
+        15 => p.signal,
+        16 => p.ok,
+        17 => p.error,
+        _ => p.text,
+    }
+}
 
 /// Authentic GitHub Linguist color for primary repository language dots.
 pub fn language_color(lang: &str) -> Rgba {
@@ -50,39 +122,43 @@ pub fn language_color(lang: &str) -> Rgba {
         "kotlin" => 0xA97BFF,
         "swift" => 0xF05138,
         "zig" => 0xEC915C,
-        _ => ACCENT_STEEL,
+        _ => return c(ACCENT_STEEL),
     };
     rgb(hex)
 }
 
-pub const FONT_UI: &str = "Segoe UI";
-pub const FONT_MONO: &str = "Cascadia Mono";
+pub const FONT_UI: &str = suite_tokens::font::SANS;
+pub const FONT_MONO: &str = suite_tokens::font::MONO;
 
-pub fn c(hex: u32) -> Rgba {
-    rgb(hex)
+pub fn c(tok: ColorToken) -> Rgba {
+    let p = active_palette();
+    rgb(token_hex(tok, &p))
 }
 
-pub fn c_alpha(hex: u32, alpha: f32) -> Rgba {
-    let mut r = rgb(hex);
+pub fn c_alpha(tok: ColorToken, alpha: f32) -> Rgba {
+    let mut r = c(tok);
     r.a = alpha.clamp(0.0, 1.0);
     r
 }
 
 pub fn hairline_subtle() -> Rgba {
-    c_alpha(TEXT_PRIMARY, 0.07)
+    rgb(active_palette().border)
 }
 
 pub fn hairline_default() -> Rgba {
-    c_alpha(TEXT_PRIMARY, 0.10)
+    rgb(active_palette().border)
 }
 
 pub fn hairline_hover() -> Rgba {
-    c_alpha(TEXT_PRIMARY, 0.16)
+    rgb(active_palette().border_strong)
 }
 
 pub fn top_highlight_shadow() -> Vec<BoxShadow> {
+    if is_light() {
+        return Vec::new();
+    }
     vec![BoxShadow {
-        color: Hsla::from(c_alpha(0xFFFFFF, 0.06)),
+        color: Hsla::from(c_alpha(TEXT_PRIMARY, 0.06)),
         offset: point(px(0.), px(1.)),
         blur_radius: px(0.),
         spread_radius: px(0.),
@@ -90,11 +166,14 @@ pub fn top_highlight_shadow() -> Vec<BoxShadow> {
 }
 
 pub fn floating_shadow() -> Vec<BoxShadow> {
+    if !is_light() {
+        return Vec::new();
+    }
     vec![BoxShadow {
-        color: Hsla::from(rgba(0x00000070)),
-        offset: point(px(0.), px(10.)),
-        blur_radius: px(24.),
-        spread_radius: px(-4.),
+        color: Hsla::from(rgba(0x1414131A)),
+        offset: point(px(0.), px(4.)),
+        blur_radius: px(12.),
+        spread_radius: px(0.),
     }]
 }
 
@@ -105,7 +184,7 @@ pub fn parse_hex_rgb(hex: &str) -> Rgba {
     {
         return rgb(val);
     }
-    rgb(ACCENT_STEEL)
+    c(ACCENT_STEEL)
 }
 
 pub fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
@@ -145,25 +224,39 @@ pub fn keycap(label: &'static str) -> Div {
 }
 
 pub fn configure_gpui_theme(cx: &mut gpui::App) {
+    static FONTS_LOADED: OnceLock<()> = OnceLock::new();
+    FONTS_LOADED.get_or_init(|| {
+        let _ = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../vendor/suite-tokens/fonts/Geist.ttf"
+            )),
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../vendor/suite-tokens/fonts/GeistMono.ttf"
+            )),
+        ]);
+    });
+    LIGHT_MODE.store(detect_system_light_theme(), Ordering::Relaxed);
+    let p = active_palette();
+
     let theme = Theme::global_mut(cx);
     theme.font_family = FONT_UI.into();
     theme.mono_font_family = FONT_MONO.into();
-    theme.colors.background = Hsla::from(c(BG_PAGE));
-    theme.colors.foreground = Hsla::from(c(TEXT_PRIMARY));
-    theme.colors.muted_foreground = Hsla::from(c(TEXT_MUTED));
-    theme.colors.border = Hsla::from(hairline_default());
-    theme.colors.input = Hsla::from(c(BG_RAISED));
-    theme.colors.caret = Hsla::from(c(ACCENT_STEEL));
-    theme.colors.selection = Hsla::from(c_alpha(ACCENT_STEEL, 0.25));
-    theme.colors.secondary = Hsla::from(c(BG_RAISED));
-    theme.colors.secondary_hover = Hsla::from(c(BG_RAISED_HOVER));
-    theme.colors.secondary_foreground = Hsla::from(c(TEXT_PRIMARY));
-    theme.colors.title_bar = Hsla::from(c(BG_DEEPEST));
-    theme.colors.title_bar_border = Hsla::from(hairline_subtle());
-    theme.colors.popover = Hsla::from(c(BG_CARD));
-    theme.colors.popover_foreground = Hsla::from(c(TEXT_PRIMARY));
-    theme.colors.scrollbar_thumb = Hsla::from(c_alpha(TEXT_PRIMARY, 0.14));
-    theme.colors.scrollbar_thumb_hover = Hsla::from(c_alpha(TEXT_PRIMARY, 0.26));
+    theme.colors.background = Hsla::from(rgb(p.bg));
+    theme.colors.foreground = Hsla::from(rgb(p.text));
+    theme.colors.muted_foreground = Hsla::from(rgb(p.text_3));
+    theme.colors.border = Hsla::from(rgb(p.border));
+    theme.colors.input = Hsla::from(rgb(p.surface_2));
+    theme.colors.caret = Hsla::from(rgb(p.accent));
+    theme.colors.selection = Hsla::from(rgba(p.accent_soft_rgba));
+    theme.colors.secondary = Hsla::from(rgb(p.surface_2));
+    theme.colors.secondary_hover = Hsla::from(rgb(p.surface_3));
+    theme.colors.secondary_foreground = Hsla::from(rgb(p.text));
+    theme.colors.title_bar = Hsla::from(rgb(p.bg));
+    theme.colors.title_bar_border = Hsla::from(rgb(p.border));
+    theme.colors.popover = Hsla::from(rgb(p.surface));
+    theme.colors.popover_foreground = Hsla::from(rgb(p.text));
+    theme.colors.scrollbar_thumb = Hsla::from(rgb(p.surface_3));
+    theme.colors.scrollbar_thumb_hover = Hsla::from(rgb(p.border_strong));
 }
 
 pub struct ShelfAssets;

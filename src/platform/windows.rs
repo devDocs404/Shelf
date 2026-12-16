@@ -92,8 +92,8 @@ fn focus_existing_shelf_window() {
     }
 }
 
-/// Applies Win11 DWM dark mode, caption, text, and subtle border colors matching ArtCraft.
-pub fn apply_dark_window_chrome(window: &gpui::Window) {
+/// Applies Win11 DWM light/dark mode, caption, text, and subtle border colors.
+pub fn apply_dark_window_chrome(window: &gpui::Window, light: bool, p: suite_tokens::Palette) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
@@ -104,11 +104,10 @@ pub fn apply_dark_window_chrome(window: &gpui::Window) {
     };
     let hwnd = handle.hwnd.get() as HWND;
 
-    let colorref = |r: u32, g: u32, b: u32| -> u32 { r | (g << 8) | (b << 16) };
-    let dark_mode: i32 = 1;
-    let caption = colorref(0x0F, 0x0F, 0x10);
-    let title_text = colorref(0xED, 0xED, 0xED);
-    let border_color = colorref(0x26, 0x26, 0x29);
+    let dark_mode: i32 = if light { 0 } else { 1 };
+    let caption = suite_tokens::to_colorref(p.bg);
+    let title_text = suite_tokens::to_colorref(p.text);
+    let border_color = suite_tokens::to_colorref(p.border);
 
     // SAFETY: `hwnd` is a valid Win32 window handle and pointers match 4-byte attribute values.
     unsafe {

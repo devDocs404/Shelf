@@ -556,7 +556,7 @@ pub fn probe_repo(
         author: gh_repo.owner.login.clone(),
         category: "Utilities".into(),
         accent: "#58A6FF".into(),
-        icon_url: None,
+        icon_url: discover_repo_icon_url(&gh_repo.full_name),
         homepage,
         source,
         user_added: true,
@@ -861,6 +861,69 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Builds prioritized candidate `raw.githubusercontent.com` icon URLs for a repository slug.
+pub fn candidate_repo_icon_urls(repo_slug: &str) -> Vec<String> {
+    let slug = normalize_repo_slug(repo_slug).unwrap_or_else(|_| repo_slug.trim().to_string());
+    let repo_lower = slug
+        .split('/')
+        .nth(1)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let mut candidates = vec![
+        "src-tauri/icons/128x128.png".to_string(),
+        "src-tauri/icons/icon.png".to_string(),
+        "app-icon.png".to_string(),
+        "assets/icon.png".to_string(),
+        "assets/logo.png".to_string(),
+    ];
+    if !repo_lower.is_empty() {
+        candidates.push(format!("assets/{repo_lower}.png"));
+        candidates.push(format!("assets/{repo_lower}-256.png"));
+    }
+    candidates.extend([
+        "assets/icons/icon.png".to_string(),
+        "docs/icon.png".to_string(),
+        "docs/logo.png".to_string(),
+        "resources/icon.png".to_string(),
+        "build/icon.png".to_string(),
+        "public/icon.png".to_string(),
+        "icon.png".to_string(),
+        "logo.png".to_string(),
+        "src-tauri/icons/icon.ico".to_string(),
+        "assets/icon.ico".to_string(),
+        "icon.ico".to_string(),
+    ]);
+
+    let mut urls = Vec::with_capacity(candidates.len());
+    for rel in candidates {
+        let url = format!("https://raw.githubusercontent.com/{slug}/HEAD/{rel}");
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+/// Probes common repository icon locations on raw CDN (0 GitHub API quota).
+pub fn discover_repo_icon_url(repo_slug: &str) -> Option<String> {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build();
+    let agent: ureq::Agent = config.into();
+
+    for url in candidate_repo_icon_urls(repo_slug) {
+        if let Ok(resp) = agent.head(&url).header("User-Agent", USER_AGENT).call()
+            && resp.status().as_u16() == 200
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
 /// Downloads an app icon (`png`, `ico`, `webp`, `jpg`), normalizes it to <= 96x96 PNG, and caches it.
 pub fn fetch_and_cache_icon(icon_url: &str, dest_png: &Path) -> Result<PathBuf, String> {
     let agent = build_api_agent();
@@ -882,7 +945,7 @@ pub fn fetch_and_cache_icon(icon_url: &str, dest_png: &Path) -> Result<PathBuf, 
     let img = image::load_from_memory(&bytes)
         .map_err(|e| format!("Failed decoding icon image: {e}"))?;
     let resized = if img.width() > 96 || img.height() > 96 {
-        img.resize_exact(96, 96, image::imageops::FilterType::Lanczos3)
+        img.resize(96, 96, image::imageops::FilterType::Lanczos3)
     } else {
         img
     };
@@ -1274,5 +1337,19 @@ cargo test
         ));
         assert!(matches!(&blocks[4], MdBlock::Bullet(b) if b == "Portable zip extraction"));
         assert!(matches!(&blocks[6], MdBlock::CodeBlock(c) if c == "cargo test"));
+    }
+
+    #[test]
+    fn generates_deduplicated_repo_icon_candidates() {
+        let urls = candidate_repo_icon_urls("devDocs404/Bench");
+        assert_eq!(
+            urls.first().map(String::as_str),
+            Some("https://raw.githubusercontent.com/devDocs404/Bench/HEAD/src-tauri/icons/128x128.png")
+        );
+        assert!(urls.iter().any(|u| u.ends_with("/app-icon.png")));
+        assert!(urls.iter().any(|u| u.ends_with("/assets/bench.png")));
+
+        let unique: std::collections::HashSet<&String> = urls.iter().collect();
+        assert_eq!(unique.len(), urls.len());
     }
 }

@@ -24,7 +24,7 @@ mod stub {
         Ok(Some(SingleInstanceGuard))
     }
 
-    pub fn apply_dark_window_chrome(_window: &gpui::Window) {}
+    pub fn apply_dark_window_chrome(_window: &gpui::Window, _light: bool, _p: suite_tokens::Palette) {}
 
     pub fn toggle_window_maximize(_window: &gpui::Window) {}
 

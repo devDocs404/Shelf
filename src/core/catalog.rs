@@ -63,6 +63,14 @@ pub fn merge_catalogs(
             app.user_added = true;
         }
         if let Some(pos) = merged.iter().position(|existing| existing.id == app.id) {
+            if app.icon_url.as_deref().is_none_or(|u| u.trim().is_empty())
+                && merged[pos]
+                    .icon_url
+                    .as_deref()
+                    .is_some_and(|u| !u.trim().is_empty())
+            {
+                app.icon_url = merged[pos].icon_url.clone();
+            }
             merged[pos] = app;
         } else {
             merged.push(app);
@@ -157,5 +165,35 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "custom1");
         assert!(merged[0].user_added);
+    }
+
+    #[test]
+    fn merge_preserves_icon_url_when_custom_override_omits_it() {
+        let base = load_embedded_catalog().unwrap();
+        let mut custom_without_icon = sample_app("bench", "Bench");
+        custom_without_icon.icon_url = None;
+
+        let merged = merge_catalogs(
+            base.clone(),
+            None,
+            &[custom_without_icon],
+            &[],
+            true,
+        );
+        let bench = merged.iter().find(|a| a.id == "bench").unwrap();
+        assert!(bench.user_added);
+        assert_eq!(
+            bench.icon_url.as_deref(),
+            Some("https://raw.githubusercontent.com/devDocs404/Bench/main/src-tauri/icons/128x128.png")
+        );
+
+        let mut custom_with_icon = sample_app("bench", "Bench");
+        custom_with_icon.icon_url = Some("https://example.com/custom-bench.png".into());
+        let merged_explicit = merge_catalogs(base, None, &[custom_with_icon], &[], true);
+        let bench_explicit = merged_explicit.iter().find(|a| a.id == "bench").unwrap();
+        assert_eq!(
+            bench_explicit.icon_url.as_deref(),
+            Some("https://example.com/custom-bench.png")
+        );
     }
 }

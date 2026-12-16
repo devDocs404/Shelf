@@ -4,8 +4,9 @@ use super::{
         ACCENT_STEEL, BG_CARD, BG_DEEPEST, BG_PAGE, BG_RAISED, BG_RAISED_ACTIVE, BG_RAISED_HOVER,
         FONT_MONO, FONT_UI, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER, PRIMARY_BTN_TEXT,
         SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, ShelfAssets, TEXT_MUTED, TEXT_PRIMARY,
-        TEXT_SECONDARY, c, c_alpha, configure_gpui_theme, floating_shadow, hairline_default,
-        hairline_hover, hairline_subtle, keycap, parse_hex_rgb, svg_icon, top_highlight_shadow,
+        TEXT_SECONDARY, active_palette, c, c_alpha, configure_gpui_theme, floating_shadow,
+        hairline_default, hairline_hover, hairline_subtle, is_light, keycap, parse_hex_rgb,
+        refresh_system_theme, svg_icon, top_highlight_shadow,
     },
 };
 use flume::{Receiver, Sender};
@@ -96,12 +97,20 @@ pub enum ViewMode {
     List,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinCtrlAction {
+    Minimize,
+    Maximize,
+    Close,
+}
+
 #[derive(Clone)]
 pub struct AddAppDraft {
     pub repo_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
     pub tagline_input: Entity<InputState>,
     pub category_input: Entity<InputState>,
+    pub icon_url_input: Entity<InputState>,
     pub accent: String,
     pub probing: bool,
     pub probe_error: Option<String>,
@@ -159,6 +168,7 @@ pub enum WorkerEvent {
     IconCached {
         app_id: String,
         path: PathBuf,
+        discovered_url: Option<String>,
     },
     JobProgress {
         app_id: String,
@@ -205,6 +215,7 @@ pub struct ShelfApp {
     pub categories: Vec<String>,
     pub accent_cache: BTreeMap<String, Rgba>,
     pub cached_icons: BTreeMap<String, PathBuf>,
+    pub icon_discovery_attempted: BTreeSet<String>,
     pub managed_disk_bytes: u64,
 
     pub tab: Tab,
@@ -338,6 +349,7 @@ impl ShelfApp {
             categories: Vec::new(),
             accent_cache: BTreeMap::new(),
             cached_icons: BTreeMap::new(),
+            icon_discovery_attempted: BTreeSet::new(),
             managed_disk_bytes: 0,
             tab: Tab::Apps,
             source_filter: SourceFilter::All,
@@ -372,6 +384,7 @@ impl ShelfApp {
 
         app.spawn_disk_usage_refresh();
         app.spawn_icon_fetches();
+        window.focus(&app.focus_handle);
         if app.config.check_updates_on_startup {
             app.start_check_all_updates_impl(false);
             app.start_check_shelf_update();
@@ -384,9 +397,9 @@ impl ShelfApp {
                 while let Ok(ev) = rx.try_recv() {
                     batch.push(ev);
                 }
-                let alive = this.update_in(cx, |app, _, cx| {
+                let alive = this.update_in(cx, |app, window, cx| {
                     for ev in batch {
-                        app.handle_worker_event(ev, cx);
+                        app.handle_worker_event(ev, window, cx);
                     }
                     cx.notify();
                 });
@@ -400,7 +413,12 @@ impl ShelfApp {
         app
     }
 
-    fn handle_worker_event(&mut self, ev: WorkerEvent, cx: &mut Context<Self>) {
+    fn handle_worker_event(
+        &mut self,
+        ev: WorkerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
             WorkerEvent::ReleaseChecked { app_id, outcome } => match outcome {
                 Ok(info) => {
@@ -459,8 +477,32 @@ impl ShelfApp {
                     }
                 }
             }
-            WorkerEvent::IconCached { app_id, path } => {
-                self.cached_icons.insert(app_id, path);
+            WorkerEvent::IconCached {
+                app_id,
+                path,
+                discovered_url,
+            } => {
+                self.cached_icons.insert(app_id.clone(), path);
+                if let Some(url) = discovered_url {
+                    if let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id)
+                        && app.icon_url.as_deref().is_none_or(|u| u.trim().is_empty())
+                    {
+                        app.icon_url = Some(url.clone());
+                    }
+                    if let Some(custom) = self
+                        .config
+                        .custom_apps
+                        .iter_mut()
+                        .find(|a| a.id == app_id)
+                        && custom
+                            .icon_url
+                            .as_deref()
+                            .is_none_or(|u| u.trim().is_empty())
+                    {
+                        custom.icon_url = Some(url);
+                        let _ = storage::save_config(&self.paths, &self.config);
+                    }
+                }
             }
             WorkerEvent::JobProgress { app_id, progress } => {
                 if let Some(job) = self.active_jobs.get_mut(&app_id) {
@@ -505,6 +547,13 @@ impl ShelfApp {
                     draft.probing = false;
                     match *res {
                         Ok((app, release, meta)) => {
+                            if let Some(icon_url) = app.icon_url.clone()
+                                && draft.icon_url_input.read(cx).value().trim().is_empty()
+                            {
+                                draft
+                                    .icon_url_input
+                                    .update(cx, |s, cx| s.set_value(icon_url, window, cx));
+                            }
                             draft.probe_error = None;
                             draft.probed_app = Some(app);
                             draft.probed_release = release;
@@ -540,6 +589,7 @@ impl ShelfApp {
                     self.repo_cache = Default::default();
                     self.readme_cache.clear();
                     self.cached_icons.clear();
+                    self.icon_discovery_attempted.clear();
                     self.remote_catalog = None;
                     self.rebuild_merged_apps();
                     self.set_toast("Cache cleared", false);
@@ -684,22 +734,39 @@ impl ShelfApp {
         });
     }
 
-    pub fn spawn_icon_fetches(&self) {
+    pub fn spawn_icon_fetches(&mut self) {
+        let icons_dir = self.paths.icons_dir.clone();
         for app in &self.apps {
-            let Some(url) = app.icon_url.clone().filter(|u| !u.trim().is_empty()) else {
-                continue;
-            };
-            let dest = self.paths.icons_dir.join(format!("{}.png", app.id));
+            let dest = icons_dir.join(format!("{}.png", app.id));
             if dest.exists() {
                 continue;
             }
             let app_id = app.id.clone();
             let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                if let Ok(path) = github::fetch_and_cache_icon(&url, &dest) {
-                    let _ = tx.send(WorkerEvent::IconCached { app_id, path });
-                }
-            });
+            if let Some(url) = app.icon_url.clone().filter(|u| !u.trim().is_empty()) {
+                std::thread::spawn(move || {
+                    if let Ok(path) = github::fetch_and_cache_icon(&url, &dest) {
+                        let _ = tx.send(WorkerEvent::IconCached {
+                            app_id,
+                            path,
+                            discovered_url: None,
+                        });
+                    }
+                });
+            } else if self.icon_discovery_attempted.insert(app.id.clone()) {
+                let repo = app.source.repo().to_string();
+                std::thread::spawn(move || {
+                    if let Some(url) = github::discover_repo_icon_url(&repo)
+                        && let Ok(path) = github::fetch_and_cache_icon(&url, &dest)
+                    {
+                        let _ = tx.send(WorkerEvent::IconCached {
+                            app_id,
+                            path,
+                            discovered_url: Some(url),
+                        });
+                    }
+                });
+            }
         }
     }
 
@@ -1048,6 +1115,10 @@ impl ShelfApp {
                 .default_value("Utilities")
                 .placeholder("Category")
         });
+        let icon_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Auto-detected from repo or paste PNG/ICO URL")
+        });
         repo_input.update(cx, |s, cx| s.focus(window, cx));
 
         self.modal = ModalState::AddApp(Box::new(AddAppDraft {
@@ -1055,6 +1126,7 @@ impl ShelfApp {
             name_input,
             tagline_input,
             category_input,
+            icon_url_input,
             accent: "#58A6FF".into(),
             probing: false,
             probe_error: None,
@@ -1583,8 +1655,7 @@ impl ShelfApp {
                             .child(self.render_win_ctrl(
                                 "win-min",
                                 "window-minimize",
-                                WindowControlArea::Min,
-                                false,
+                                WinCtrlAction::Minimize,
                             ))
                             .child(self.render_win_ctrl(
                                 "win-max",
@@ -1593,14 +1664,12 @@ impl ShelfApp {
                                 } else {
                                     "window-maximize"
                                 },
-                                WindowControlArea::Max,
-                                false,
+                                WinCtrlAction::Maximize,
                             ))
                             .child(self.render_win_ctrl(
                                 "win-close",
                                 "window-close",
-                                WindowControlArea::Close,
-                                true,
+                                WinCtrlAction::Close,
                             )),
                     ),
             )
@@ -1675,9 +1744,9 @@ impl ShelfApp {
         &self,
         id: &'static str,
         icon: &'static str,
-        area: WindowControlArea,
-        is_close: bool,
+        action: WinCtrlAction,
     ) -> impl IntoElement {
+        let is_close = action == WinCtrlAction::Close;
         div()
             .id(id)
             .w(px(44.))
@@ -1685,13 +1754,25 @@ impl ShelfApp {
             .flex()
             .items_center()
             .justify_center()
-            .window_control_area(area)
+            .cursor_pointer()
             .hover(move |s| {
                 if is_close {
                     s.bg(c_alpha(SEMANTIC_NEGATIVE, 0.85))
                 } else {
                     s.bg(c(BG_RAISED))
                 }
+            })
+            .active(move |s| {
+                if is_close {
+                    s.bg(c(SEMANTIC_NEGATIVE))
+                } else {
+                    s.bg(c(BG_RAISED_ACTIVE))
+                }
+            })
+            .on_click(move |_, window, _| match action {
+                WinCtrlAction::Minimize => window.minimize_window(),
+                WinCtrlAction::Maximize => platform::toggle_window_maximize(window),
+                WinCtrlAction::Close => window.remove_window(),
             })
             .child(svg_icon(icon, 12., c(TEXT_SECONDARY)))
     }
@@ -1883,9 +1964,20 @@ impl ShelfApp {
             .flex()
             .items_center()
             .rounded(px(6.))
+            .relative()
             .when(active, |s| {
                 s.bg(c(BG_RAISED))
                     .shadow(top_highlight_shadow())
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(suite_tokens::ink_tab::INSET))
+                            .right(px(suite_tokens::ink_tab::INSET))
+                            .h(px(suite_tokens::ink_tab::THICKNESS))
+                            .rounded(px(suite_tokens::ink_tab::RADIUS))
+                            .bg(rgb(active_palette().accent)),
+                    )
             })
             .text_size(px(12.))
             .font_weight(if active {
@@ -1921,9 +2013,20 @@ impl ShelfApp {
             .flex()
             .items_center()
             .rounded(px(6.))
+            .relative()
             .when(active, |s| {
                 s.bg(c(BG_RAISED))
                     .shadow(top_highlight_shadow())
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(suite_tokens::ink_tab::INSET))
+                            .right(px(suite_tokens::ink_tab::INSET))
+                            .h(px(suite_tokens::ink_tab::THICKNESS))
+                            .rounded(px(suite_tokens::ink_tab::RADIUS))
+                            .bg(rgb(active_palette().accent)),
+                    )
             })
             .text_size(px(12.))
             .font_weight(if active {
@@ -2007,9 +2110,20 @@ impl ShelfApp {
             .items_center()
             .justify_center()
             .rounded(px(6.))
+            .relative()
             .when(active, |s| {
                 s.bg(c(BG_RAISED))
                     .shadow(top_highlight_shadow())
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(suite_tokens::ink_tab::INSET))
+                            .right(px(suite_tokens::ink_tab::INSET))
+                            .h(px(suite_tokens::ink_tab::THICKNESS))
+                            .rounded(px(suite_tokens::ink_tab::RADIUS))
+                            .bg(rgb(active_palette().accent)),
+                    )
             })
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
@@ -2295,15 +2409,15 @@ impl ShelfApp {
 
 impl Render for ShelfApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.chrome_applied {
-            platform::apply_dark_window_chrome(window);
+        if !self.chrome_applied || refresh_system_theme() {
+            configure_gpui_theme(cx);
+            platform::apply_dark_window_chrome(window, is_light(), active_palette());
             self.chrome_applied = true;
         }
 
         div()
             .id("shelf-root")
             .key_context("ShelfRoot")
-            .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_refresh_all))
@@ -2322,9 +2436,20 @@ impl Render for ShelfApp {
                 }
             }))
             .child(self.render_titlebar(window, cx))
-            .child(self.render_filter_bar(cx))
-            .child(self.render_content(window, cx))
-            .child(self.render_status_bar(cx))
+            .child(
+                div()
+                    .id("shelf-body")
+                    .track_focus(&self.focus_handle)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_filter_bar(cx))
+                    .child(self.render_content(window, cx))
+                    .child(self.render_status_bar(cx)),
+            )
             .children(self.render_toast(cx))
             .children(modals::render_modal(self, window, cx))
     }
