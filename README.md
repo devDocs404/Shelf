@@ -16,6 +16,11 @@ Ultra-light, native Rust Windows app catalog and launcher built with [GPUI](http
 - **Safe portable + installer management**: Extracts portable archives safely (Zip-Slip checked), verifies SHA-256 checksums when published, creates optional Start Menu shortcuts, and falls back to silent native installers when needed.
 - **Privacy by design**: Zero telemetry. Any optional GitHub personal access token is encrypted at rest using **Windows DPAPI** (`secrets.dpapi`) and is never written to `config.json` or exported bundles.
 
+## Installation (Windows)
+
+- **Setup Installer (recommended)**: Download `Shelf-v<version>-windows-x86_64-setup.exe` from [GitHub Releases](https://github.com/devDocs404/Shelf/releases). It installs Shelf per-user into `%LOCALAPPDATA%\Programs\Shelf` (no admin required) and registers a Start Menu shortcut and `App Paths` entry so Shelf appears in Windows Search and Apps & Features.
+- **Portable**: Download `Shelf-windows-x86_64.exe` to run Shelf directly from any folder without installation.
+
 ## Data Storage & Privacy
 
 Everything Shelf stores locally lives under `%LOCALAPPDATA%\Shelf` (or a custom directory passed via `--data-dir <path>` or `SHELF_DATA_DIR`):
@@ -39,9 +44,12 @@ cargo clippy --all-targets -- -D warnings
 
 # Build standalone release binary (statically linked CRT)
 cargo build --release
+
+# Package portable executable + Windows setup installer into dist\
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-The standalone executable is output to `target\release\shelf.exe`.
+The standalone executable is output to `target\release\shelf.exe`, and packaged release artifacts (including `Shelf-v<version>-windows-x86_64-setup.exe`) are output to `dist\`.
 
 ## Contributing
 

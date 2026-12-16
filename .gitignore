@@ -1,4 +1,6 @@
 /target
+/dist
+/.tools
 *.old
 *.new
 *.dpapi
