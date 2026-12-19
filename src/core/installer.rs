@@ -2,13 +2,17 @@ use super::{
     github::{build_api_agent, build_download_agent, parse_expected_sha256},
     model::{
         AppSource, CatalogApp, InstallKind, InstalledApp, ReleaseAsset, ReleaseInfo, ShelfConfig,
-        TaskPhase, TaskProgress, unix_now,
+        TaskPhase, TaskProgress, sanitize_path_label, unix_now, validate_app_id, validate_filename,
+        validate_silent_arg,
     },
     storage::StoragePaths,
 };
 use crate::platform;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fmt::Write as _,
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -19,6 +23,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+const MAX_ZIP_ENTRIES: usize = 10_000;
+const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -35,23 +42,21 @@ pub fn install_or_update_app(
 ) -> Result<InstalledApp, String> {
     paths.ensure_dirs()?;
 
+    let app_id = validate_app_id(&app.id)?;
     let asset = release
         .selected_asset
         .as_ref()
         .ok_or_else(|| format!("No compatible Windows release asset found for {}", app.name))?;
+    let asset_name = validate_filename(&asset.name)?;
 
-    let stage_root = paths
-        .staging_dir
-        .join(format!("{}-{}", app.id, unix_now()));
-    fs::create_dir_all(&stage_root)
-        .map_err(|e| format!("Failed creating staging dir: {e}"))?;
+    let stage_root = paths.staging_dir.join(format!("{app_id}-{}", unix_now()));
+    fs::create_dir_all(&stage_root).map_err(|e| format!("Failed creating staging dir: {e}"))?;
 
     let result = (|| {
-        let artifact_path = stage_root.join(&asset.name);
+        let artifact_path = stage_root.join(asset_name);
         let computed_sha = download_file_with_hash(
-            &asset.download_url,
+            asset,
             &artifact_path,
-            asset.size,
             config.github_token.as_deref(),
             &cancel,
             &on_progress,
@@ -105,6 +110,7 @@ pub fn install_staged_artifact(
     stage_root: &Path,
     on_progress: impl Fn(TaskProgress),
 ) -> Result<InstalledApp, String> {
+    let app_id = validate_app_id(&app.id)?;
     let AppSource::GithubRelease {
         executable,
         silent_args,
@@ -134,15 +140,16 @@ pub fn install_staged_artifact(
                         .unwrap_or("app.exe")
                         .to_string()
                 });
-            let staged_exe = payload_dir.join(&exe_name);
+            let exe_name = validate_filename(&exe_name)?;
+            let staged_exe = payload_dir.join(exe_name);
             fs::copy(artifact_path, &staged_exe)
                 .map_err(|e| format!("Failed staging executable: {e}"))?;
 
-            let target_dir = paths.apps_dir.join(&app.id);
+            let target_dir = paths.apps_dir.join(app_id);
             atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
 
             InstalledApp {
-                id: app.id.clone(),
+                id: app_id.to_string(),
                 version: release.version.clone(),
                 install_kind: InstallKind::PortableExe,
                 install_dir: target_dir.clone(),
@@ -174,11 +181,11 @@ pub fn install_staged_artifact(
                 message: format!("Activating {}", app.name),
             });
 
-            let target_dir = paths.apps_dir.join(&app.id);
+            let target_dir = paths.apps_dir.join(app_id);
             atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
 
             InstalledApp {
-                id: app.id.clone(),
+                id: app_id.to_string(),
                 version: release.version.clone(),
                 install_kind: InstallKind::PortableZip,
                 install_dir: target_dir.clone(),
@@ -218,13 +225,52 @@ pub fn install_staged_artifact(
 
 fn ensure_start_menu_shortcut(app: &CatalogApp, installed: &mut InstalledApp) {
     if let Some(dir) = platform::start_menu_shelf_dir() {
-        let lnk = dir.join(format!("{}.lnk", app.name));
+        let safe_name = sanitize_path_label(&app.name);
+        let lnk = dir.join(format!("{safe_name}.lnk"));
         if platform::create_shortcut(&installed.executable_path, &lnk, &app.tagline).is_ok()
             && !installed.shortcuts.contains(&lnk)
         {
             installed.shortcuts.push(lnk);
         }
     }
+}
+
+pub(crate) fn build_native_installer_args(
+    artifact_path: &Path,
+    kind: InstallKind,
+    silent_args: Option<&[String]>,
+) -> Result<(OsString, Vec<OsString>), String> {
+    if let Some(extra) = silent_args {
+        for arg in extra {
+            validate_silent_arg(arg)?;
+        }
+    }
+
+    let is_msi = kind == InstallKind::MsiInstaller
+        || artifact_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+
+    if is_msi {
+        let mut args = vec![
+            OsString::from("/i"),
+            artifact_path.as_os_str().to_os_string(),
+            OsString::from("/qn"),
+            OsString::from("/norestart"),
+        ];
+        if let Some(extra) = silent_args {
+            args.extend(extra.iter().map(OsString::from));
+        }
+        return Ok((OsString::from("msiexec.exe"), args));
+    }
+
+    let args = if let Some(extra) = silent_args {
+        extra.iter().map(OsString::from).collect()
+    } else {
+        vec![OsString::from("/S")]
+    };
+    Ok((artifact_path.as_os_str().to_os_string(), args))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,29 +284,12 @@ fn run_native_installer(
     computed_sha: &str,
     existing: Option<&InstalledApp>,
 ) -> Result<InstalledApp, String> {
+    let (program, args) = build_native_installer_args(artifact_path, kind, silent_args)?;
+
     let before = platform::snapshot_uninstall_registry();
 
-    let mut cmd = if kind == InstallKind::MsiInstaller
-        || artifact_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
-    {
-        let mut c = Command::new("msiexec.exe");
-        c.arg("/i").arg(artifact_path).arg("/qn").arg("/norestart");
-        if let Some(extra) = silent_args {
-            c.args(extra);
-        }
-        c
-    } else {
-        let mut c = Command::new(artifact_path);
-        if let Some(extra) = silent_args {
-            c.args(extra);
-        } else {
-            c.arg("/S");
-        }
-        c
-    };
+    let mut cmd = Command::new(program);
+    cmd.args(args);
 
     #[cfg(windows)]
     cmd.creation_flags(platform::CREATE_NO_WINDOW);
@@ -277,15 +306,11 @@ fn run_native_installer(
     }
 
     let after = platform::snapshot_uninstall_registry();
-    let entry = platform::diff_uninstall_registry(&before, &after).or_else(|| {
-        after.values().find(|e| {
-            e.display_name
-                .to_ascii_lowercase()
-                .contains(&app.name.to_ascii_lowercase())
-        }).cloned()
-    });
+    let entry = select_uninstall_entry(&before, &after, &app.name, expected_exe);
 
-    let exe_name = expected_exe.unwrap_or("app.exe");
+    let exe_name = expected_exe
+        .and_then(|s| validate_filename(s).ok())
+        .unwrap_or("app.exe");
     let mut install_dir = existing
         .map(|e| e.install_dir.clone())
         .unwrap_or_else(|| default_programs_dir(&app.name));
@@ -298,12 +323,7 @@ fn run_native_installer(
         if let Some(loc) = reg.install_location.filter(|p| p.exists()) {
             install_dir = loc;
         }
-        if let Some(icon_exe) = reg.display_icon.filter(|p| {
-            p.exists()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        }) {
+        if let Some(icon_exe) = reg.display_icon.filter(|p| is_usable_display_icon(p)) {
             executable_path = icon_exe.clone();
             if let Some(parent) = icon_exe.parent() {
                 install_dir = parent.to_path_buf();
@@ -337,10 +357,198 @@ fn run_native_installer(
     })
 }
 
+fn old_dir_path(dir: &Path) -> PathBuf {
+    let mut os = dir.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+fn is_system_display_icon(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    file_name == "msiexec.exe"
+        || normalized.contains(r"\windows\system32\")
+        || normalized.contains(r"\windows\syswow64\")
+}
+
+fn is_usable_display_icon(path: &Path) -> bool {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    path.exists()
+        && !is_system_display_icon(path)
+        && !file_name.contains("unins")
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+fn tokenize_display_name(s: &str) -> Vec<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '(' | ')'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn score_uninstall_entry(
+    entry: &platform::UninstallEntry,
+    app_name: &str,
+    expected_exe: Option<&str>,
+) -> u32 {
+    let mut score = 0u32;
+    let display = entry.display_name.trim().to_ascii_lowercase();
+    let target = app_name.trim().to_ascii_lowercase();
+    if !target.is_empty() {
+        if display == target {
+            score += 100;
+        } else {
+            let display_tokens = tokenize_display_name(&display);
+            let target_tokens = tokenize_display_name(&target);
+            if !target_tokens.is_empty()
+                && display_tokens
+                    .windows(target_tokens.len())
+                    .any(|w| w == target_tokens.as_slice())
+            {
+                score += 60;
+            }
+        }
+    }
+    if let (Some(exe), Some(icon)) = (
+        expected_exe.map(str::trim).filter(|s| !s.is_empty()),
+        entry.display_icon.as_deref(),
+    ) && !is_system_display_icon(icon)
+        && icon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(exe))
+    {
+        score += 80;
+    }
+    score
+}
+
+/// Selects the most likely uninstall registry entry for an installed/updated app.
+pub(crate) fn select_uninstall_entry(
+    before: &BTreeMap<String, platform::UninstallEntry>,
+    after: &BTreeMap<String, platform::UninstallEntry>,
+    app_name: &str,
+    expected_exe: Option<&str>,
+) -> Option<platform::UninstallEntry> {
+    let changed: Vec<(&String, &platform::UninstallEntry)> = after
+        .iter()
+        .filter(|(k, v)| before.get(*k) != Some(*v))
+        .collect();
+
+    if let Some((_, best)) = changed
+        .iter()
+        .map(|(k, v)| (score_uninstall_entry(v, app_name, expected_exe), (*k, *v)))
+        .filter(|(score, _)| *score > 0)
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(a.1.0)))
+        .map(|(_, pair)| pair)
+    {
+        return Some(best.clone());
+    }
+
+    let brand_new: Vec<&platform::UninstallEntry> = after
+        .iter()
+        .filter(|(k, _)| !before.contains_key(*k))
+        .map(|(_, v)| v)
+        .collect();
+    if brand_new.len() == 1 {
+        return Some(brand_new[0].clone());
+    }
+
+    after
+        .iter()
+        .map(|(k, v)| (score_uninstall_entry(v, app_name, expected_exe), (k, v)))
+        .filter(|(score, _)| *score >= 60)
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(a.1.0)))
+        .map(|(_, (_, v))| v.clone())
+}
+
+/// Rewrites/appends silent uninstall arguments cleanly per installer family.
+pub(crate) fn prepare_silent_uninstall_command(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (exe, args) = platform::split_command_line(trimmed);
+    let exe_lower = exe.to_ascii_lowercase();
+    let exe_name = Path::new(&exe_lower)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&exe_lower);
+
+    let has_silent = args.iter().any(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "/s" | "/silent" | "/verysilent" | "/qn" | "/quiet" | "--silent" | "-s"
+        )
+    });
+
+    if exe_name == "msiexec" || exe_name == "msiexec.exe" {
+        let mut out_args: Vec<String> = Vec::with_capacity(args.len() + 2);
+        for tok in &args {
+            if tok.eq_ignore_ascii_case("/i") {
+                out_args.push("/X".to_string());
+            } else if let Some(rest) = tok.strip_prefix("/I").or_else(|| tok.strip_prefix("/i"))
+                && rest.starts_with('{')
+            {
+                out_args.push(format!("/X{rest}"));
+            } else {
+                out_args.push(tok.clone());
+            }
+        }
+        if !has_silent {
+            out_args.push("/qn".to_string());
+            out_args.push("/norestart".to_string());
+        }
+        let mut result = if exe.contains(char::is_whitespace) && !exe.starts_with('"') {
+            format!("\"{exe}\"")
+        } else {
+            exe
+        };
+        for a in out_args {
+            result.push(' ');
+            if a.contains(char::is_whitespace) {
+                result.push('"');
+                result.push_str(&a);
+                result.push('"');
+            } else {
+                result.push_str(&a);
+            }
+        }
+        return result;
+    }
+
+    let mut adjusted = trimmed.to_string();
+    if !has_silent {
+        if exe_name.contains("uninstall") {
+            adjusted.push_str(" /S");
+        } else if exe_name.contains("unins") {
+            adjusted.push_str(" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART");
+        }
+    }
+    adjusted
+}
+
 fn default_programs_dir(app_name: &str) -> PathBuf {
+    let safe_name = sanitize_path_label(app_name);
     directories::BaseDirs::new()
-        .map(|b| b.data_local_dir().join("Programs").join(app_name))
-        .unwrap_or_else(|| PathBuf::from(app_name))
+        .map(|b| b.data_local_dir().join("Programs").join(&safe_name))
+        .unwrap_or_else(|| PathBuf::from(safe_name))
 }
 
 /// Uninstalls either a Shelf-managed portable app or a native Windows installer app.
@@ -356,14 +564,10 @@ pub fn uninstall_app(
         message: format!("Uninstalling {app_name}"),
     });
 
-    for shortcut in &installed.shortcuts {
-        platform::remove_shortcut(shortcut);
-    }
-
-    if installed.install_kind.is_portable() || installed.uninstall_command.is_none() {
+    if installed.install_kind.is_portable() {
         if installed.install_dir.exists() {
             // Rename first so a locked running executable fails cleanly before deleting sibling files.
-            let trash = installed.install_dir.with_extension("old");
+            let trash = old_dir_path(&installed.install_dir);
             if trash.exists() {
                 let _ = fs::remove_dir_all(&trash);
             }
@@ -385,37 +589,57 @@ pub fn uninstall_app(
                 ));
             }
         }
+        for shortcut in &installed.shortcuts {
+            platform::remove_shortcut(shortcut);
+        }
         return Ok(());
     }
 
-    if let Some(cmd) = &installed.uninstall_command {
-        let mut adjusted = cmd.clone();
-        if !adjusted.to_ascii_lowercase().contains("/s")
-            && !adjusted.to_ascii_lowercase().contains("/qn")
-            && adjusted.to_ascii_lowercase().contains("uninstall")
-        {
-            adjusted.push_str(" /S");
-        }
-        platform::run_silent_command(&adjusted)?;
-    }
+    let Some(cmd) = &installed.uninstall_command else {
+        return Err(format!(
+            "No uninstall command recorded for {app_name}. Uninstall it via Windows Settings > Installed apps."
+        ));
+    };
 
+    let adjusted = prepare_silent_uninstall_command(cmd);
+    platform::run_silent_command(&adjusted)?;
+    for shortcut in &installed.shortcuts {
+        platform::remove_shortcut(shortcut);
+    }
     Ok(())
 }
 
-fn download_file_with_hash(
-    url: &str,
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) fn download_file_with_hash(
+    asset: &ReleaseAsset,
     dest: &Path,
-    expected_size: u64,
     token: Option<&str>,
     cancel: &AtomicBool,
     on_progress: &impl Fn(TaskProgress),
 ) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Download cancelled".into());
+    }
+    let (url, use_octet_stream) = super::github::resolve_asset_download(asset, token);
+    super::github::validate_https_url(url)?;
     let agent = build_download_agent();
     let mut req = agent
         .get(url)
         .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")));
+    if use_octet_stream {
+        req = req
+            .header("Accept", "application/octet-stream")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+    }
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty())
-        && url.contains("api.github.com")
+        && super::github::is_github_token_host(url, false)
     {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -433,62 +657,90 @@ fn download_file_with_hash(
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .or((expected_size > 0).then_some(expected_size));
+        .or((asset.size > 0).then_some(asset.size));
 
-    let mut reader = resp.body_mut().as_reader();
-    let mut out = fs::File::create(dest)
-        .map_err(|e| format!("Failed creating download file {}: {e}", dest.display()))?;
+    let write_result = (|| {
+        let mut reader = resp.body_mut().as_reader();
+        let mut out = fs::File::create(dest)
+            .map_err(|e| format!("Failed creating download file {}: {e}", dest.display()))?;
 
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut done: u64 = 0;
-    let mut last_emit = Instant::now() - Duration::from_millis(100);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut done: u64 = 0;
+        let mut last_emit = Instant::now() - Duration::from_millis(100);
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Download cancelled".into());
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Download cancelled".into());
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Download stream error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Failed writing download to disk: {e}"))?;
+            hasher.update(&buf[..n]);
+            done += n as u64;
+
+            if last_emit.elapsed() >= Duration::from_millis(50) {
+                on_progress(TaskProgress {
+                    phase: TaskPhase::Downloading,
+                    bytes_done: done,
+                    bytes_total: total,
+                    message: match total {
+                        Some(t) if t > 0 => format!(
+                            "{:.0}% · {} / {}",
+                            (done as f64 / t as f64) * 100.0,
+                            super::model::format_bytes(done),
+                            super::model::format_bytes(t)
+                        ),
+                        _ => format!("Downloaded {}", super::model::format_bytes(done)),
+                    },
+                });
+                last_emit = Instant::now();
+            }
         }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Download stream error: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("Failed writing download to disk: {e}"))?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
 
-        if last_emit.elapsed() >= Duration::from_millis(50) {
-            on_progress(TaskProgress {
-                phase: TaskPhase::Downloading,
-                bytes_done: done,
-                bytes_total: total,
-                message: match total {
-                    Some(t) if t > 0 => format!(
-                        "{:.0}% · {} / {}",
-                        (done as f64 / t as f64) * 100.0,
-                        super::model::format_bytes(done),
-                        super::model::format_bytes(t)
-                    ),
-                    _ => format!("Downloaded {}", super::model::format_bytes(done)),
-                },
-            });
-            last_emit = Instant::now();
-        }
+        out.flush()
+            .map_err(|e| format!("Failed flushing downloaded file: {e}"))?;
+
+        on_progress(TaskProgress {
+            phase: TaskPhase::Downloading,
+            bytes_done: done,
+            bytes_total: total.or(Some(done)),
+            message: format!("Downloaded {}", super::model::format_bytes(done)),
+        });
+
+        Ok(encode_hex_lower(&hasher.finalize()))
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    write_result
+}
+
+pub(crate) fn verify_checksum_text(
+    text: &str,
+    checksum_asset_name: &str,
+    target_filename: &str,
+    computed_sha: &str,
+) -> Result<(), String> {
+    let expected = parse_expected_sha256(text, target_filename).ok_or_else(|| {
+        format!(
+            "Checksum asset {checksum_asset_name} did not contain an entry for {target_filename}"
+        )
+    })?;
+
+    if !expected.eq_ignore_ascii_case(computed_sha) {
+        return Err(format!(
+            "SHA-256 verification failed for {target_filename} (expected {expected}, got {computed_sha})"
+        ));
     }
 
-    out.flush()
-        .map_err(|e| format!("Failed flushing downloaded file: {e}"))?;
-
-    on_progress(TaskProgress {
-        phase: TaskPhase::Downloading,
-        bytes_done: done,
-        bytes_total: total.or(Some(done)),
-        message: format!("Downloaded {}", super::model::format_bytes(done)),
-    });
-
-    Ok(hex::encode(hasher.finalize()))
+    Ok(())
 }
 
 pub fn verify_remote_checksum(
@@ -497,12 +749,19 @@ pub fn verify_remote_checksum(
     computed_sha: &str,
     token: Option<&str>,
 ) -> Result<(), String> {
+    let (url, use_octet_stream) = super::github::resolve_asset_download(checksum_asset, token);
+    super::github::validate_https_url(url)?;
     let agent = build_api_agent();
     let mut req = agent
-        .get(&checksum_asset.download_url)
+        .get(url)
         .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")));
+    if use_octet_stream {
+        req = req
+            .header("Accept", "application/octet-stream")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+    }
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty())
-        && checksum_asset.download_url.contains("api.github.com")
+        && super::github::is_github_token_host(url, false)
     {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
@@ -522,46 +781,60 @@ pub fn verify_remote_checksum(
         .read_to_string()
         .map_err(|e| format!("Failed reading checksum file: {e}"))?;
 
-    let expected = parse_expected_sha256(&text, target_filename).ok_or_else(|| {
-        format!(
-            "Checksum asset {} did not contain an entry for {target_filename}",
-            checksum_asset.name
-        )
-    })?;
-
-    if !expected.eq_ignore_ascii_case(computed_sha) {
-        return Err(format!(
-            "SHA-256 verification failed for {target_filename} (expected {expected}, got {computed_sha})"
-        ));
-    }
-
-    Ok(())
+    verify_checksum_text(&text, &checksum_asset.name, target_filename, computed_sha)
 }
 
-/// Safely extracts a ZIP archive into `dest`, rejecting path traversal (Zip-Slip).
+/// Safely extracts a ZIP archive into `dest`, rejecting Zip-Slip, symlinks, and zip bombs.
 pub fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    extract_zip_safe_with_limits(zip_path, dest, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_BYTES)
+}
+
+fn extract_zip_safe_with_limits(
+    zip_path: &Path,
+    dest: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| format!("Failed creating extract dir: {e}"))?;
     let file = fs::File::open(zip_path)
         .map_err(|e| format!("Failed opening archive {}: {e}", zip_path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("Invalid ZIP archive {}: {e}", zip_path.display()))?;
 
+    if archive.len() > max_entries {
+        return Err(format!(
+            "Rejected ZIP archive with {} entries (limit is {max_entries})",
+            archive.len()
+        ));
+    }
+
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed reading ZIP entry #{i}: {e}"))?;
+
+        if entry.is_symlink() {
+            return Err(format!("Rejected symlink entry in ZIP: {}", entry.name()));
+        }
 
         let rel = entry
             .enclosed_name()
             .ok_or_else(|| format!("Rejected unsafe ZIP entry path: {}", entry.name()))?
             .to_path_buf();
 
-        // Extra defense-in-depth check on path components.
-        if rel
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        {
-            return Err(format!("Rejected unsafe ZIP path: {}", rel.display()));
+        // Extra defense-in-depth check on every path component (including Windows reserved names).
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    let seg_str = seg
+                        .to_str()
+                        .ok_or_else(|| format!("Rejected non-UTF-8 ZIP path: {}", rel.display()))?;
+                    validate_filename(seg_str)
+                        .map_err(|_| format!("Rejected unsafe ZIP path: {}", rel.display()))?;
+                }
+                _ => return Err(format!("Rejected unsafe ZIP path: {}", rel.display())),
+            }
         }
 
         let out_path = dest.join(&rel);
@@ -575,8 +848,17 @@ pub fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<(), String> {
             }
             let mut out_file = fs::File::create(&out_path)
                 .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
-            std::io::copy(&mut entry, &mut out_file)
+            let remaining = max_total_bytes.saturating_sub(total_written);
+            let copied = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out_file)
                 .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+            if copied > remaining {
+                drop(out_file);
+                let _ = fs::remove_file(&out_path);
+                return Err(format!(
+                    "Rejected ZIP archive exceeding extracted size limit ({max_total_bytes} bytes)"
+                ));
+            }
+            total_written = total_written.saturating_add(copied);
         }
     }
 
@@ -588,7 +870,10 @@ fn unwrap_single_root_dir(dir: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed inspecting extracted dir: {e}"))?
         .filter_map(Result::ok)
         .collect();
-    if entries.len() == 1 && entries[0].path().is_dir() {
+    if entries.len() == 1
+        && !super::storage::is_symlink_or_reparse(&entries[0].path())
+        && entries[0].path().is_dir()
+    {
         return Ok(entries[0].path());
     }
     Ok(dir.to_path_buf())
@@ -617,7 +902,7 @@ pub fn atomic_swap_dir(payload_dir: &Path, target_dir: &Path, app_name: &str) ->
             .map_err(|e| format!("Failed placing {app_name} into {}: {e}", target_dir.display()));
     }
 
-    let backup = target_dir.with_extension("old");
+    let backup = old_dir_path(target_dir);
     if backup.exists() {
         let _ = fs::remove_dir_all(&backup);
     }
@@ -674,21 +959,30 @@ pub fn find_main_executable(root: &Path, preferred: Option<&str>) -> Result<Path
 }
 
 fn collect_exes(root: &Path, cur: &Path, depth: usize, out: &mut Vec<(usize, u64, PathBuf)>) {
+    if depth > super::storage::MAX_WALK_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if super::storage::is_symlink_or_reparse(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
             collect_exes(root, &path, depth + 1, out);
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
             && let Ok(rel) = path.strip_prefix(root)
         {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push((depth, size, rel.to_path_buf()));
+            out.push((depth, meta.len(), rel.to_path_buf()));
         }
     }
 }
@@ -704,7 +998,6 @@ mod tests {
         CatalogApp {
             id: id.into(),
             name: id.into(),
-            accent_split: None,
             tagline: "test app".into(),
             author: "me".into(),
             category: "Utilities".into(),
@@ -762,6 +1055,7 @@ mod tests {
             selected_asset: Some(ReleaseAsset {
                 name: "ClipOxide-windows-x86_64.exe".into(),
                 download_url: String::new(),
+                api_url: None,
                 size: 9,
                 content_type: None,
                 download_count: 0,
@@ -873,5 +1167,576 @@ mod tests {
         let evil_dest = tmp.path().join("evil_out");
         assert!(extract_zip_safe(&evil_zip, &evil_dest).is_err());
         assert!(!tmp.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn rejects_traversal_app_id_executable_and_asset_name() {
+        let tmp = TempDir::new().unwrap();
+        let paths = StoragePaths::resolve(Some(tmp.path()), None);
+        paths.ensure_dirs().unwrap();
+        let cfg = ShelfConfig {
+            create_start_menu_shortcuts: false,
+            ..Default::default()
+        };
+
+        let stage = paths.staging_dir.join("traversal");
+        fs::create_dir_all(&stage).unwrap();
+        let artifact = stage.join("good.exe");
+        fs::write(&artifact, b"bin").unwrap();
+
+        let rel = ReleaseInfo {
+            repo: "me/app".into(),
+            tag_name: "v1.0.0".into(),
+            version: "1.0.0".into(),
+            published_at: None,
+            release_notes: String::new(),
+            html_url: String::new(),
+            selected_asset: Some(ReleaseAsset {
+                name: "../outside.exe".into(),
+                download_url: "https://example.invalid/outside.exe".into(),
+                api_url: None,
+                size: 3,
+                content_type: None,
+                download_count: 0,
+            }),
+            checksum_asset: None,
+            detected_kind: InstallKind::PortableExe,
+            total_downloads: 0,
+            windows_assets: Vec::new(),
+            etag: None,
+            checked_at_unix: 0,
+        };
+
+        for (id, exe) in [
+            ("../escape", "app.exe"),
+            (r"C:\escape", "app.exe"),
+            ("safe-app", "../evil.exe"),
+        ] {
+            let app = sample_app(id, exe);
+            let res = install_staged_artifact(
+                &paths,
+                &cfg,
+                &app,
+                &rel,
+                &artifact,
+                "hash",
+                None,
+                &stage,
+                |_| {},
+            );
+            assert!(res.is_err(), "must reject ({id:?}, {exe:?})");
+        }
+        assert!(!tmp.path().join("escape").exists());
+        assert!(!paths.apps_dir.join("safe-app").exists());
+
+        let good_app = sample_app("safe-app", "app.exe");
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(
+            install_or_update_app(&paths, &cfg, &good_app, &rel, None, cancel, |_| {}).is_err()
+        );
+
+        let mut zip_rel = rel.clone();
+        zip_rel.detected_kind = InstallKind::PortableZip;
+        let escape_app = sample_app("../escape", "app.exe");
+        assert!(
+            install_staged_artifact(
+                &paths,
+                &cfg,
+                &escape_app,
+                &zip_rel,
+                &artifact,
+                "hash",
+                None,
+                &stage,
+                |_| {},
+            )
+            .is_err()
+        );
+
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let staging_before = fs::read_dir(&paths.staging_dir).unwrap().count();
+        assert!(
+            install_or_update_app(&paths, &cfg, &escape_app, &rel, None, cancel2, |_| {}).is_err()
+        );
+        assert_eq!(
+            fs::read_dir(&paths.staging_dir).unwrap().count(),
+            staging_before
+        );
+
+        let mut http_rel = rel.clone();
+        http_rel.selected_asset = Some(ReleaseAsset {
+            name: "safe.exe".into(),
+            download_url: "http://example.invalid/safe.exe".into(),
+            api_url: None,
+            size: 3,
+            content_type: None,
+            download_count: 0,
+        });
+        let cancel3 = Arc::new(AtomicBool::new(false));
+        assert!(
+            install_or_update_app(&paths, &cfg, &good_app, &http_rel, None, cancel3, |_| {})
+                .is_err()
+        );
+
+        let http_cs = ReleaseAsset {
+            name: "safe.sha256".into(),
+            download_url: "http://example.invalid/safe.sha256".into(),
+            api_url: None,
+            size: 64,
+            content_type: None,
+            download_count: 0,
+        };
+        assert!(verify_remote_checksum(&http_cs, "safe.exe", "abc", None).is_err());
+
+        for reserved_entry in ["sub/CON.exe", "CON .txt"] {
+            let bad_zip = tmp.path().join("reserved.zip");
+            make_zip(&bad_zip, &[(reserved_entry, b"bad")]);
+            assert!(
+                extract_zip_safe(&bad_zip, &tmp.path().join("reserved_out")).is_err(),
+                "must reject ZIP entry: {reserved_entry}"
+            );
+        }
+
+        for bad_arg in [r"TRANSFORMS=\\evil\a.mst", "/i"] {
+            let mut msi_app = sample_app("msi-app", "app.exe");
+            let AppSource::GithubRelease { silent_args, .. } = &mut msi_app.source;
+            *silent_args = Some(vec![bad_arg.into()]);
+            let mut msi_rel = http_rel.clone();
+            msi_rel.detected_kind = InstallKind::MsiInstaller;
+            assert!(
+                install_staged_artifact(
+                    &paths,
+                    &cfg,
+                    &msi_app,
+                    &msi_rel,
+                    &artifact,
+                    "hash",
+                    None,
+                    &stage,
+                    |_| {},
+                )
+                .is_err(),
+                "must reject silent arg: {bad_arg}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_uninstall_entry_scores_accurately_and_avoids_substrings() {
+        let mk = |key: &str, display: &str, icon: Option<&str>| platform::UninstallEntry {
+            key_name: key.into(),
+            display_name: display.into(),
+            install_location: None,
+            display_icon: icon.map(PathBuf::from),
+            uninstall_string: Some(r"C:\App\uninstall.exe".into()),
+            quiet_uninstall_string: None,
+        };
+
+        let mut before = BTreeMap::new();
+        before.insert(
+            "HKLM\\existing".into(),
+            mk("HKLM\\existing", "Existing", None),
+        );
+
+        // Multiple new entries: alphabetical first is unrelated, second matches exactly.
+        let mut after = before.clone();
+        after.insert(
+            "HKCU\\aaa".into(),
+            mk("HKCU\\aaa", "Unrelated Helper", None),
+        );
+        after.insert(
+            "HKCU\\zzz".into(),
+            mk("HKCU\\zzz", "Bench", Some(r"C:\Apps\Bench\bench.exe")),
+        );
+        let picked = select_uninstall_entry(&before, &after, "Bench", Some("bench.exe"));
+        assert_eq!(
+            picked.as_ref().map(|e| e.key_name.as_str()),
+            Some("HKCU\\zzz")
+        );
+
+        // Substring traps must not match ("MySQL Workbench" != "Bench", "Notepad++" != "Notepad").
+        let mut traps = before.clone();
+        traps.insert("HKLM\\wb".into(), mk("HKLM\\wb", "MySQL Workbench", None));
+        traps.insert("HKLM\\npp".into(), mk("HKLM\\npp", "Notepad++", None));
+        assert!(select_uninstall_entry(&before, &traps, "Bench", None).is_none());
+        assert!(select_uninstall_entry(&before, &traps, "Notepad", None).is_none());
+
+        // Single brand-new entry still falls back cleanly when display name differs.
+        let mut single = before.clone();
+        single.insert(
+            "HKCU\\weird".into(),
+            mk("HKCU\\weird", "Totally Different Name", None),
+        );
+        assert_eq!(
+            select_uninstall_entry(&before, &single, "Bench", None)
+                .as_ref()
+                .map(|e| e.key_name.as_str()),
+            Some("HKCU\\weird")
+        );
+
+        // System display icons (msiexec.exe, System32) must not be treated as usable app exes.
+        assert!(is_system_display_icon(Path::new(
+            r"C:\Windows\System32\msiexec.exe"
+        )));
+        assert!(is_system_display_icon(Path::new(
+            r"C:\Windows\SysWOW64\shell32.dll"
+        )));
+
+        // Uninstaller executables must not be selected as the app's DisplayIcon launch target.
+        let tmp = TempDir::new().unwrap();
+        let app_exe = tmp.path().join("MyApp.exe");
+        let inno_unins = tmp.path().join("unins000.exe");
+        let nsis_unins = tmp.path().join("uninstall.exe");
+        for f in [&app_exe, &inno_unins, &nsis_unins] {
+            fs::write(f, b"mz").unwrap();
+        }
+        assert!(is_usable_display_icon(&app_exe));
+        assert!(!is_usable_display_icon(&inno_unins));
+        assert!(!is_usable_display_icon(&nsis_unins));
+    }
+
+    #[test]
+    fn uninstall_safety_and_silent_command_rewriting() {
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("my.app");
+        fs::create_dir_all(&install_dir).unwrap();
+        let marker = install_dir.join("keep.txt");
+        fs::write(&marker, b"keep").unwrap();
+        let shortcut = tmp.path().join("Native.lnk");
+        fs::write(&shortcut, b"lnk").unwrap();
+
+        assert_eq!(old_dir_path(&install_dir), tmp.path().join("my.app.old"));
+
+        let native = InstalledApp {
+            id: "native".into(),
+            version: "1.0.0".into(),
+            install_kind: InstallKind::NsisInstaller,
+            install_dir: install_dir.clone(),
+            executable_path: install_dir.join("app.exe"),
+            uninstall_command: None,
+            sha256: None,
+            shortcuts: vec![shortcut.clone()],
+            installed_at_unix: 0,
+        };
+        assert!(uninstall_app("Native", &native, |_| {}).is_err());
+        assert!(marker.exists());
+        assert!(shortcut.exists());
+
+        assert_eq!(
+            prepare_silent_uninstall_command("MsiExec.exe /I{ABC-123}"),
+            "MsiExec.exe /X{ABC-123} /qn /norestart"
+        );
+        assert_eq!(
+            prepare_silent_uninstall_command("msiexec /i {ABC-123} /qn"),
+            "msiexec /X {ABC-123} /qn"
+        );
+        assert_eq!(
+            prepare_silent_uninstall_command(r#""C:\Program Files\SomeApp\unins000.exe""#),
+            r#""C:\Program Files\SomeApp\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART"#
+        );
+        assert_eq!(
+            prepare_silent_uninstall_command(r#""C:\Program Files\SomeApp\uninstall.exe""#),
+            r#""C:\Program Files\SomeApp\uninstall.exe" /S"#
+        );
+        assert_eq!(
+            prepare_silent_uninstall_command(r#""C:\Program Files\SomeApp\uninstall.exe" /S"#),
+            r#""C:\Program Files\SomeApp\uninstall.exe" /S"#
+        );
+    }
+
+    #[test]
+    fn zip_extraction_enforces_limits_and_rejects_symlinks() {
+        let tmp = TempDir::new().unwrap();
+
+        // Byte limit rejects overflow and removes the partial file.
+        let bomb_zip = tmp.path().join("bomb.zip");
+        make_zip(&bomb_zip, &[("big.bin", &[b'A'; 64])]);
+        let bomb_out = tmp.path().join("bomb_out");
+        assert!(extract_zip_safe_with_limits(&bomb_zip, &bomb_out, 10, 32).is_err());
+        assert!(!bomb_out.join("big.bin").exists());
+
+        // Entry count limit rejects archives with too many entries.
+        let many_zip = tmp.path().join("many.zip");
+        make_zip(
+            &many_zip,
+            &[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")],
+        );
+        assert!(
+            extract_zip_safe_with_limits(&many_zip, &tmp.path().join("many_out"), 2, 1024).is_err()
+        );
+
+        // Symlink entry is rejected.
+        let link_zip = tmp.path().join("symlink.zip");
+        {
+            let f = fs::File::create(&link_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            w.add_symlink("evil-link", "../secret.txt", SimpleFileOptions::default())
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let link_out = tmp.path().join("link_out");
+        assert!(extract_zip_safe(&link_zip, &link_out).is_err());
+        assert!(!link_out.join("evil-link").exists());
+    }
+
+    #[test]
+    fn find_main_executable_bounds_depth_and_skips_junction_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("pkg");
+        let sub = root.join("bin");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("good.exe"), b"exe").unwrap();
+
+        let mut deep = root.join("deep");
+        for i in 0..=(super::super::storage::MAX_WALK_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("too-deep.exe"), vec![0u8; 4096]).unwrap();
+
+        #[cfg(windows)]
+        let junction = sub.join("loop");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+
+        let found = find_main_executable(&root, Some("too-deep.exe")).unwrap();
+        assert_eq!(found, PathBuf::from("bin").join("good.exe"));
+
+        #[cfg(windows)]
+        fs::remove_dir(&junction).unwrap();
+    }
+
+    #[test]
+    fn atomic_swap_dir_swaps_and_rolls_back_on_failure() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("app");
+        let payload = tmp.path().join("payload");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("ver.txt"), b"v1").unwrap();
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("ver.txt"), b"v2").unwrap();
+
+        atomic_swap_dir(&payload, &target, "App").unwrap();
+        assert_eq!(fs::read(target.join("ver.txt")).unwrap(), b"v2");
+        assert!(!old_dir_path(&target).exists());
+
+        // Missing payload triggers rollback and leaves the original target intact.
+        let missing = tmp.path().join("does-not-exist");
+        assert!(atomic_swap_dir(&missing, &target, "App").is_err());
+        assert_eq!(fs::read(target.join("ver.txt")).unwrap(), b"v2");
+        assert!(!old_dir_path(&target).exists());
+    }
+
+    #[test]
+    fn verify_checksum_text_checks_match_case_mismatch_and_missing() {
+        let digest = encode_hex_lower(&Sha256::digest(b"hello"));
+        let upper = digest.to_ascii_uppercase();
+        assert!(
+            verify_checksum_text(
+                &format!("SHA256 (My App.zip) = {upper}"),
+                "SHA256SUMS",
+                "My App.zip",
+                &digest
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_checksum_text(
+                &format!("{digest} *My App.zip"),
+                "SHA256SUMS",
+                "My App.zip",
+                &digest
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_checksum_text(
+                &format!("{digest}  My App.zip"),
+                "SHA256SUMS",
+                "My App.zip",
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            )
+            .is_err()
+        );
+        assert!(
+            verify_checksum_text(
+                &format!("{digest}  Other.zip"),
+                "SHA256SUMS",
+                "My App.zip",
+                &digest
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn build_native_installer_args_handles_msi_nsis_powertoys_and_invalid_args() {
+        let (prog, args) =
+            build_native_installer_args(Path::new("app.msi"), InstallKind::Auto, None).unwrap();
+        assert_eq!(prog, OsString::from("msiexec.exe"));
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("/i"),
+                OsString::from("app.msi"),
+                OsString::from("/qn"),
+                OsString::from("/norestart"),
+            ]
+        );
+
+        let (prog, args) =
+            build_native_installer_args(Path::new("setup.exe"), InstallKind::NsisInstaller, None)
+                .unwrap();
+        assert_eq!(prog, OsString::from("setup.exe"));
+        assert_eq!(args, vec![OsString::from("/S")]);
+
+        let pt_args = vec!["/quiet".to_string(), "/norestart".to_string()];
+        let (prog, args) = build_native_installer_args(
+            Path::new("PowerToysSetup.exe"),
+            InstallKind::NsisInstaller,
+            Some(&pt_args),
+        )
+        .unwrap();
+        assert_eq!(prog, OsString::from("PowerToysSetup.exe"));
+        assert_eq!(
+            args,
+            vec![OsString::from("/quiet"), OsString::from("/norestart")]
+        );
+
+        assert!(
+            build_native_installer_args(
+                Path::new("setup.msi"),
+                InstallKind::MsiInstaller,
+                Some(&["/i".to_string()])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn download_file_with_hash_rejects_cancelled_and_http_without_stray_file() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("asset.bin");
+        let asset = ReleaseAsset {
+            name: "asset.bin".into(),
+            download_url: "http://example.invalid/asset.bin".into(),
+            api_url: None,
+            size: 16,
+            content_type: None,
+            download_count: 0,
+        };
+
+        let cancelled = AtomicBool::new(true);
+        assert!(download_file_with_hash(&asset, &dest, None, &cancelled, &|_| {}).is_err());
+        assert!(!dest.exists());
+
+        let active = AtomicBool::new(false);
+        assert!(download_file_with_hash(&asset, &dest, None, &active, &|_| {}).is_err());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn cross_drive_install_update_and_uninstall_when_configured() {
+        let Some(alt_root_os) = std::env::var_os("SHELF_TEST_CROSS_DRIVE_DIR") else {
+            return;
+        };
+        let alt_apps_dir = PathBuf::from(alt_root_os).join("apps");
+        let c_tmp = TempDir::new().unwrap();
+        let paths = StoragePaths::resolve(Some(c_tmp.path()), Some(&alt_apps_dir));
+        assert_eq!(paths.staging_dir, alt_apps_dir.join(".staging"));
+        paths.ensure_dirs().unwrap();
+        let cfg = ShelfConfig {
+            create_start_menu_shortcuts: false,
+            ..Default::default()
+        };
+
+        // Portable EXE install -> update -> uninstall across root (C:) and apps_dir (D:).
+        let exe_app = sample_app("xdrive-exe", "xdrive.exe");
+        let stage1 = paths.staging_dir.join("xd-exe-1");
+        fs::create_dir_all(&stage1).unwrap();
+        let art1 = stage1.join("xdrive.exe");
+        fs::write(&art1, b"xdrive-v1").unwrap();
+        let rel1 = ReleaseInfo {
+            repo: "me/app".into(),
+            tag_name: "v1.0.0".into(),
+            version: "1.0.0".into(),
+            published_at: None,
+            release_notes: String::new(),
+            html_url: String::new(),
+            selected_asset: None,
+            checksum_asset: None,
+            detected_kind: InstallKind::PortableExe,
+            total_downloads: 0,
+            windows_assets: Vec::new(),
+            etag: None,
+            checked_at_unix: 0,
+        };
+        let inst1 = install_staged_artifact(
+            &paths,
+            &cfg,
+            &exe_app,
+            &rel1,
+            &art1,
+            "sha1",
+            None,
+            &stage1,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&inst1.executable_path).unwrap(), b"xdrive-v1");
+
+        let stage2 = paths.staging_dir.join("xd-exe-2");
+        fs::create_dir_all(&stage2).unwrap();
+        let art2 = stage2.join("xdrive.exe");
+        fs::write(&art2, b"xdrive-v2").unwrap();
+        let mut rel2 = rel1.clone();
+        rel2.version = "2.0.0".into();
+        let inst2 = install_staged_artifact(
+            &paths,
+            &cfg,
+            &exe_app,
+            &rel2,
+            &art2,
+            "sha2",
+            Some(&inst1),
+            &stage2,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&inst2.executable_path).unwrap(), b"xdrive-v2");
+        uninstall_app(&exe_app.name, &inst2, |_| {}).unwrap();
+        assert!(!inst2.install_dir.exists());
+
+        // Portable ZIP install -> uninstall across root (C:) and apps_dir (D:).
+        let zip_app = sample_app("xdrive-zip", "tool.exe");
+        let stage3 = paths.staging_dir.join("xd-zip-1");
+        fs::create_dir_all(&stage3).unwrap();
+        let zip_path = stage3.join("tool-portable.zip");
+        make_zip(&zip_path, &[("tool-1.0/tool.exe", b"zip-bin")]);
+        let mut zip_rel = rel1;
+        zip_rel.detected_kind = InstallKind::PortableZip;
+        let inst_zip = install_staged_artifact(
+            &paths,
+            &cfg,
+            &zip_app,
+            &zip_rel,
+            &zip_path,
+            "sha3",
+            None,
+            &stage3,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&inst_zip.executable_path).unwrap(), b"zip-bin");
+        uninstall_app(&zip_app.name, &inst_zip, |_| {}).unwrap();
+        assert!(!inst_zip.install_dir.exists());
     }
 }

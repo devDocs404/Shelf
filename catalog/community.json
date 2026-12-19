@@ -150,7 +150,11 @@
           "*.sha256"
         ],
         "executable": "PowerToys.exe",
-        "install_kind": "nsis_installer"
+        "install_kind": "nsis_installer",
+        "silent_args": [
+          "/quiet",
+          "/norestart"
+        ]
       }
     },
     {

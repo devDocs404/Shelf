@@ -20,6 +20,9 @@ try {
     if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
         throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version."
     }
+    if ($env:EXPECTED_RELEASE_TAG -and $env:EXPECTED_RELEASE_TAG -ne "v$version") {
+        throw "Expected release tag $env:EXPECTED_RELEASE_TAG does not match Cargo.toml version $version."
+    }
 
     if (-not $SkipBuild) {
         $cargoExe = if (Get-Command cargo -ErrorAction SilentlyContinue) { 'cargo' } else { Join-Path $HOME '.cargo\bin\cargo.exe' }

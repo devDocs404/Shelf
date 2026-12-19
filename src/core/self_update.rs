@@ -1,18 +1,65 @@
 use super::{
-    github::{ReleaseFetchOutcome, build_api_agent, build_download_agent, fetch_latest_release, parse_expected_sha256},
-    model::{AppSource, InstallKind, ReleaseInfo, TaskPhase, TaskProgress, is_update_available},
+    github::fetch_latest_release,
+    installer::{download_file_with_hash, verify_remote_checksum},
+    model::{AppSource, InstallKind, ReleaseInfo, TaskProgress, is_update_available},
 };
-use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     fs,
-    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliArgs {
+    pub cleanup_old: bool,
+    pub wait_pid: Option<u32>,
+    pub data_dir: Option<PathBuf>,
+}
+
+/// Parses launch flags, advancing past option values so paths are not re-read as flags.
+pub fn parse_cli_args(args: &[String]) -> CliArgs {
+    let mut parsed = CliArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cleanup-old" => parsed.cleanup_old = true,
+            "--wait-pid" => {
+                if let Some(val) = args.get(i + 1) {
+                    parsed.wait_pid = val.parse::<u32>().ok().filter(|&pid| pid > 0);
+                    i += 1;
+                }
+            }
+            "--data-dir" => {
+                if let Some(val) = args.get(i + 1) {
+                    if !val.is_empty() {
+                        parsed.data_dir = Some(PathBuf::from(val));
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parsed
+}
+
+/// Builds relaunch arguments forwarding parent PID and any custom `--data-dir`.
+pub fn build_relaunch_args(parent_pid: u32, data_dir: Option<&Path>) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("--cleanup-old"),
+        OsString::from("--wait-pid"),
+        OsString::from(parent_pid.to_string()),
+    ];
+    if let Some(dir) = data_dir {
+        args.push(OsString::from("--data-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    args
+}
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -21,11 +68,32 @@ pub fn current_version() -> &'static str {
 /// Removes `<current_exe>.old` left behind by a previous self-update.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = old_backup_path(&exe);
-        if old.exists() {
-            let _ = fs::remove_file(old);
+        cleanup_old_binary_at(&exe, 1, Duration::ZERO);
+    }
+}
+
+/// Retries removing `<current_exe>.old` while the old process finishes shutting down.
+pub fn cleanup_old_binary_with_retry() {
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_old_binary_at(&exe, 15, Duration::from_millis(100));
+    }
+}
+
+pub fn cleanup_old_binary_at(exe: &Path, retries: usize, retry_delay: Duration) -> bool {
+    let old = old_backup_path(exe);
+    let attempts = retries.max(1);
+    for attempt in 0..attempts {
+        if !old.exists() {
+            return true;
+        }
+        if fs::remove_file(&old).is_ok() {
+            return true;
+        }
+        if attempt + 1 < attempts && !retry_delay.is_zero() {
+            std::thread::sleep(retry_delay);
         }
     }
+    !old.exists()
 }
 
 fn old_backup_path(exe: &Path) -> PathBuf {
@@ -85,6 +153,7 @@ pub fn apply_self_update_from_file(current_exe: &Path, new_exe: &Path) -> Result
 pub fn download_and_apply_self_update(
     release: &ReleaseInfo,
     token: Option<&str>,
+    data_dir_override: Option<&Path>,
     cancel: Arc<AtomicBool>,
     on_progress: impl Fn(TaskProgress),
 ) -> Result<(), String> {
@@ -97,92 +166,37 @@ pub fn download_and_apply_self_update(
         std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {e}"))?;
     let staged = new_staged_path(&current_exe);
 
-    let agent = build_download_agent();
-    let mut req = agent
-        .get(&asset.download_url)
-        .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")));
-    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty())
-        && asset.download_url.contains("api.github.com")
-    {
-        req = req.header("Authorization", &format!("Bearer {tok}"));
-    }
-
-    let mut resp = req
-        .call()
-        .map_err(|e| format!("Self-update download failed: {e}"))?;
-    if resp.status().as_u16() != 200 {
-        return Err(format!(
-            "Self-update download returned HTTP {}",
-            resp.status().as_u16()
-        ));
-    }
-
-    let mut reader = resp.body_mut().as_reader();
-    let mut out = fs::File::create(&staged)
-        .map_err(|e| format!("Failed creating {}: {e}", staged.display()))?;
-
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut done: u64 = 0;
-
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(&staged);
-            return Err("Self-update cancelled".into());
-        }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Self-update stream error: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("Failed writing self-update: {e}"))?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
-
+    let sha = download_file_with_hash(asset, &staged, token, cancel.as_ref(), &|p| {
         on_progress(TaskProgress {
-            phase: TaskPhase::Downloading,
-            bytes_done: done,
-            bytes_total: (asset.size > 0).then_some(asset.size),
-            message: format!("Updating Shelf ({})", super::model::format_bytes(done)),
+            phase: p.phase,
+            bytes_done: p.bytes_done,
+            bytes_total: p.bytes_total,
+            message: format!(
+                "Updating Shelf ({})",
+                super::model::format_bytes(p.bytes_done)
+            ),
         });
-    }
-    let _ = out.flush();
-    drop(out);
+    })?;
 
-    let sha = hex::encode(hasher.finalize());
-    if let Some(cs) = &release.checksum_asset {
-        let cs_agent = build_api_agent();
-        let mut resp = cs_agent
-            .get(&cs.download_url)
-            .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")))
-            .call()
-            .map_err(|e| format!("Failed fetching Shelf checksum: {e}"))?;
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("Failed reading Shelf checksum: {e}"))?;
-        let expected = parse_expected_sha256(&text, &asset.name)
-            .ok_or_else(|| "Checksum file missing Shelf entry".to_string())?;
-        if !expected.eq_ignore_ascii_case(&sha) {
-            let _ = fs::remove_file(&staged);
-            return Err("Shelf self-update SHA-256 mismatch".into());
-        }
+    if let Some(cs) = &release.checksum_asset
+        && let Err(err) = verify_remote_checksum(cs, &asset.name, &sha, token)
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
     }
 
-    apply_self_update_from_file(&current_exe, &staged)?;
+    if let Err(err) = apply_self_update_from_file(&current_exe, &staged) {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
 
     Command::new(&current_exe)
-        .arg("--cleanup-old")
+        .args(build_relaunch_args(std::process::id(), data_dir_override))
         .spawn()
         .map_err(|e| format!("Updated Shelf binary, but failed to relaunch: {e}"))?;
 
     Ok(())
 }
-
-#[allow(dead_code)]
-fn _touch(_: ReleaseFetchOutcome) {}
 
 #[cfg(test)]
 mod tests {
@@ -203,5 +217,104 @@ mod tests {
 
         fs::remove_file(&backup).unwrap();
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn self_update_rejects_plaintext_http_url() {
+        let rel = ReleaseInfo {
+            repo: "owner/shelf".into(),
+            tag_name: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            published_at: None,
+            release_notes: String::new(),
+            html_url: String::new(),
+            selected_asset: Some(super::super::model::ReleaseAsset {
+                name: "shelf.exe".into(),
+                download_url: "http://example.invalid/shelf.exe".into(),
+                api_url: None,
+                size: 10,
+                content_type: None,
+                download_count: 0,
+            }),
+            checksum_asset: None,
+            detected_kind: InstallKind::PortableExe,
+            total_downloads: 0,
+            windows_assets: Vec::new(),
+            etag: None,
+            checked_at_unix: 0,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(download_and_apply_self_update(&rel, None, None, cancel, |_| {}).is_err());
+        let staged = new_staged_path(&std::env::current_exe().unwrap());
+        assert!(!staged.exists());
+
+        let pre_cancelled = Arc::new(AtomicBool::new(true));
+        let mut https_rel = rel;
+        https_rel.selected_asset.as_mut().unwrap().download_url =
+            "https://example.invalid/shelf.exe".into();
+        assert!(
+            download_and_apply_self_update(&https_rel, None, None, pre_cancelled, |_| {}).is_err()
+        );
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn relaunch_args_round_trip_and_handle_invalid_wait_pid() {
+        let raw_no_dir: Vec<String> = build_relaunch_args(4242, None)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let parsed = parse_cli_args(&raw_no_dir);
+        assert_eq!(
+            parsed,
+            CliArgs {
+                cleanup_old: true,
+                wait_pid: Some(4242),
+                data_dir: None,
+            }
+        );
+
+        let custom_dir = Path::new(r"C:\My Shelf Data");
+        let raw_with_dir: Vec<String> = build_relaunch_args(9001, Some(custom_dir))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            parse_cli_args(&raw_with_dir),
+            CliArgs {
+                cleanup_old: true,
+                wait_pid: Some(9001),
+                data_dir: Some(custom_dir.to_path_buf()),
+            }
+        );
+
+        let bad_pid = vec![
+            "--wait-pid".to_string(),
+            "0".to_string(),
+            "--data-dir".to_string(),
+            "--cleanup-old".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&bad_pid),
+            CliArgs {
+                cleanup_old: false,
+                wait_pid: None,
+                data_dir: Some(PathBuf::from("--cleanup-old")),
+            }
+        );
+
+        let empty_dir = vec!["--data-dir".to_string(), String::new()];
+        assert_eq!(parse_cli_args(&empty_dir), CliArgs::default());
+    }
+
+    #[test]
+    fn cleanup_old_binary_at_removes_backup_and_handles_missing() {
+        let tmp = TempDir::new().unwrap();
+        let exe = tmp.path().join("shelf.exe");
+        let old = tmp.path().join("shelf.exe.old");
+        assert!(cleanup_old_binary_at(&exe, 2, Duration::ZERO));
+        fs::write(&old, b"old-binary").unwrap();
+        assert!(cleanup_old_binary_at(&exe, 2, Duration::ZERO));
+        assert!(!old.exists());
     }
 }

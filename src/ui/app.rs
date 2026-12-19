@@ -5,7 +5,7 @@ use super::{
         FONT_MONO, FONT_UI, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER, PRIMARY_BTN_TEXT,
         SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, ShelfAssets, TEXT_MUTED, TEXT_PRIMARY,
         TEXT_SECONDARY, active_palette, c, c_alpha, configure_gpui_theme, floating_shadow,
-        hairline_default, hairline_hover, hairline_subtle, is_light, keycap, parse_hex_rgb,
+        hairline_default, hairline_hover, is_light, keycap, parse_hex_rgb,
         refresh_system_theme, svg_icon, top_highlight_shadow,
     },
 };
@@ -21,7 +21,8 @@ use shelf::{
         model::{
             AppStatus, Catalog, CatalogApp, InstalledApp, ReadmeCacheEntry, ReleaseCache,
             ReleaseInfo, RepoCache, RepoMetadata, ShelfConfig, ShelfState, TaskPhase, TaskProgress,
-            compute_app_status, format_bytes, is_update_available, unix_now,
+            compute_app_status, format_bytes, is_update_available, is_valid_app_id,
+            sanitize_path_label, unix_now,
         },
         self_update,
         storage::{self, StoragePaths},
@@ -30,12 +31,16 @@ use shelf::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
+
+const MAX_CONCURRENT_NET_WORKERS: usize = 4;
+const THEME_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 actions!(shelf, [FocusSearch, EscapeAction, RefreshAll]);
 
@@ -161,6 +166,7 @@ pub enum WorkerEvent {
         outcome: Result<Option<ReadmeCacheEntry>, String>,
     },
     AllChecksFinished,
+    SingleCheckFinished,
     RemoteCatalogSynced {
         res: Result<Catalog, String>,
         is_default_feed: bool,
@@ -169,6 +175,9 @@ pub enum WorkerEvent {
         app_id: String,
         path: PathBuf,
         discovered_url: Option<String>,
+    },
+    IconFetchFailed {
+        app_id: String,
     },
     JobProgress {
         app_id: String,
@@ -201,12 +210,17 @@ pub struct Toast {
 }
 
 pub struct ShelfApp {
+    pub data_dir_override: Option<PathBuf>,
     pub paths: StoragePaths,
     pub config: ShelfConfig,
+    pub config_load_failed: bool,
     pub state: ShelfState,
+    pub state_load_failed: bool,
     pub release_cache: ReleaseCache,
     pub repo_cache: RepoCache,
     pub readme_cache: BTreeMap<String, ReadmeCacheEntry>,
+    pub readme_blocks_cache: BTreeMap<String, Vec<github::MdBlock>>,
+    pub release_notes_blocks_cache: BTreeMap<String, Vec<github::MdBlock>>,
     pub readme_errors: BTreeMap<String, String>,
     pub loading_readme_for: Option<String>,
     pub base_catalog: Catalog,
@@ -216,6 +230,7 @@ pub struct ShelfApp {
     pub accent_cache: BTreeMap<String, Rgba>,
     pub cached_icons: BTreeMap<String, PathBuf>,
     pub icon_discovery_attempted: BTreeSet<String>,
+    pub icon_fetches_in_flight: BTreeSet<String>,
     pub managed_disk_bytes: u64,
 
     pub tab: Tab,
@@ -241,6 +256,7 @@ pub struct ShelfApp {
 
     pub tx: Sender<WorkerEvent>,
     chrome_applied: bool,
+    last_theme_check: Option<Instant>,
 }
 
 pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
@@ -304,12 +320,16 @@ impl ShelfApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_paths = StoragePaths::resolve(data_dir_override.as_deref(), None);
-        let config = storage::load_config_and_token(&initial_paths).unwrap_or_default();
+        let config_load = storage::load_config_safely(&initial_paths);
+        let config_load_failed = config_load.load_error.is_some();
+        let config = config_load.value;
         let paths = initial_paths.with_apps_dir(config.apps_dir.as_deref());
         let _ = paths.ensure_dirs();
         storage::cleanup_orphaned_staging(&paths);
 
-        let state = storage::load_state(&paths).unwrap_or_default();
+        let state_load = storage::load_state_safely(&paths);
+        let state_load_failed = state_load.load_error.is_some();
+        let state = state_load.value;
         let release_cache = storage::load_release_cache(&paths);
         let repo_cache = storage::load_repo_cache(&paths);
         let base_catalog = catalog::load_embedded_catalog().unwrap_or(Catalog {
@@ -335,12 +355,17 @@ impl ShelfApp {
         let (tx, rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = flume::unbounded();
 
         let mut app = Self {
+            data_dir_override,
             paths,
             config,
+            config_load_failed,
             state,
+            state_load_failed,
             release_cache,
             repo_cache,
             readme_cache: BTreeMap::new(),
+            readme_blocks_cache: BTreeMap::new(),
+            release_notes_blocks_cache: BTreeMap::new(),
             readme_errors: BTreeMap::new(),
             loading_readme_for: None,
             base_catalog,
@@ -350,6 +375,7 @@ impl ShelfApp {
             accent_cache: BTreeMap::new(),
             cached_icons: BTreeMap::new(),
             icon_discovery_attempted: BTreeSet::new(),
+            icon_fetches_in_flight: BTreeSet::new(),
             managed_disk_bytes: 0,
             tab: Tab::Apps,
             source_filter: SourceFilter::All,
@@ -371,10 +397,14 @@ impl ShelfApp {
             toast: None,
             tx,
             chrome_applied: false,
+            last_theme_check: None,
         };
 
         app.rebuild_merged_apps();
         for item in &app.apps {
+            if !is_valid_app_id(&item.id) {
+                continue;
+            }
             let p = app.paths.icons_dir.join(format!("{}.png", item.id));
             if p.exists() {
                 cached_icons.insert(item.id.clone(), p);
@@ -382,11 +412,40 @@ impl ShelfApp {
         }
         app.cached_icons = cached_icons;
 
+        let mut startup_warnings = Vec::new();
+        if config_load.load_error.is_some() {
+            let backup_note = config_load
+                .backup_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| format!(" (backup: {n})"))
+                .unwrap_or_default();
+            startup_warnings.push(format!(
+                "Could not read config.json{backup_note}; saves are paused"
+            ));
+        }
+        if state_load.load_error.is_some() {
+            let backup_note = state_load
+                .backup_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| format!(" (backup: {n})"))
+                .unwrap_or_default();
+            startup_warnings.push(format!(
+                "Could not read state.json{backup_note}; install changes are paused"
+            ));
+        }
+        if !startup_warnings.is_empty() {
+            app.set_toast(startup_warnings.join(" · "), true);
+        }
+
         app.spawn_disk_usage_refresh();
         app.spawn_icon_fetches();
         window.focus(&app.focus_handle);
         if app.config.check_updates_on_startup {
-            app.start_check_all_updates_impl(false);
+            app.start_check_all_updates_impl(false, true);
             app.start_check_shelf_update();
         }
 
@@ -422,7 +481,7 @@ impl ShelfApp {
         match ev {
             WorkerEvent::ReleaseChecked { app_id, outcome } => match outcome {
                 Ok(info) => {
-                    self.release_cache.entries.insert(app_id, info);
+                    self.cache_release(app_id, info);
                 }
                 Err(err) => self.set_toast(err, true),
             },
@@ -439,7 +498,7 @@ impl ShelfApp {
                     Ok(Some(entry)) => {
                         self.readme_errors.remove(&app_id);
                         let _ = storage::save_readme_cache(&self.paths, &app_id, &entry);
-                        self.readme_cache.insert(app_id, entry);
+                        self.cache_readme(app_id, entry);
                     }
                     Ok(None) => {
                         self.readme_errors.remove(&app_id);
@@ -454,6 +513,10 @@ impl ShelfApp {
                 let _ = storage::save_release_cache(&self.paths, &self.release_cache);
                 let _ = storage::save_repo_cache(&self.paths, &self.repo_cache);
             }
+            WorkerEvent::SingleCheckFinished => {
+                let _ = storage::save_release_cache(&self.paths, &self.release_cache);
+                let _ = storage::save_repo_cache(&self.paths, &self.repo_cache);
+            }
             WorkerEvent::RemoteCatalogSynced { res, is_default_feed } => {
                 self.syncing_catalog = false;
                 match res {
@@ -462,7 +525,7 @@ impl ShelfApp {
                         self.remote_catalog = Some(cat);
                         self.rebuild_merged_apps();
                         self.spawn_icon_fetches();
-                        self.start_check_all_updates_impl(false);
+                        self.start_check_all_updates_impl(false, false);
                         if !is_default_feed {
                             self.set_toast("Catalog synced", false);
                         }
@@ -482,6 +545,7 @@ impl ShelfApp {
                 path,
                 discovered_url,
             } => {
+                self.icon_fetches_in_flight.remove(&app_id);
                 self.cached_icons.insert(app_id.clone(), path);
                 if let Some(url) = discovered_url {
                     if let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id)
@@ -489,20 +553,24 @@ impl ShelfApp {
                     {
                         app.icon_url = Some(url.clone());
                     }
-                    if let Some(custom) = self
-                        .config
-                        .custom_apps
-                        .iter_mut()
-                        .find(|a| a.id == app_id)
+                    if !self.config_load_failed
+                        && let Some(custom) = self
+                            .config
+                            .custom_apps
+                            .iter_mut()
+                            .find(|a| a.id == app_id)
                         && custom
                             .icon_url
                             .as_deref()
                             .is_none_or(|u| u.trim().is_empty())
                     {
                         custom.icon_url = Some(url);
-                        let _ = storage::save_config(&self.paths, &self.config);
+                        let _ = self.persist_config();
                     }
                 }
+            }
+            WorkerEvent::IconFetchFailed { app_id } => {
+                self.icon_fetches_in_flight.remove(&app_id);
             }
             WorkerEvent::JobProgress { app_id, progress } => {
                 if let Some(job) = self.active_jobs.get_mut(&app_id) {
@@ -516,7 +584,7 @@ impl ShelfApp {
                         let app_name = self.app_name(&app_id);
                         let ver = installed.version.clone();
                         self.state.installed.insert(app_id, installed);
-                        if let Err(err) = storage::save_state(&self.paths, &self.state) {
+                        if let Err(err) = self.persist_state() {
                             self.set_toast(err, true);
                         } else {
                             self.set_toast(format!("{app_name} {ver} installed"), false);
@@ -532,7 +600,7 @@ impl ShelfApp {
                     Ok(()) => {
                         let app_name = self.app_name(&app_id);
                         self.state.installed.remove(&app_id);
-                        if let Err(err) = storage::save_state(&self.paths, &self.state) {
+                        if let Err(err) = self.persist_state() {
                             self.set_toast(err, true);
                         } else {
                             self.set_toast(format!("Uninstalled {app_name}"), false);
@@ -588,8 +656,11 @@ impl ShelfApp {
                     self.release_cache = Default::default();
                     self.repo_cache = Default::default();
                     self.readme_cache.clear();
+                    self.readme_blocks_cache.clear();
+                    self.release_notes_blocks_cache.clear();
                     self.cached_icons.clear();
                     self.icon_discovery_attempted.clear();
+                    self.icon_fetches_in_flight.clear();
                     self.remote_catalog = None;
                     self.rebuild_merged_apps();
                     self.set_toast("Cache cleared", false);
@@ -601,6 +672,14 @@ impl ShelfApp {
         }
     }
 
+    pub fn persist_config(&self) -> Result<(), String> {
+        storage::save_config_guarded(&self.paths, &self.config, self.config_load_failed)
+    }
+
+    pub fn persist_state(&self) -> Result<(), String> {
+        storage::save_state_guarded(&self.paths, &self.state, self.state_load_failed)
+    }
+
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
         self.toast = Some(Toast {
             message: msg.into(),
@@ -608,10 +687,34 @@ impl ShelfApp {
         });
     }
 
+    pub fn cache_readme(&mut self, app_id: String, entry: ReadmeCacheEntry) {
+        let blocks = github::parse_markdown_blocks(&entry.content);
+        self.readme_blocks_cache.insert(app_id.clone(), blocks);
+        self.readme_cache.insert(app_id, entry);
+    }
+
+    pub fn cache_release(&mut self, app_id: String, info: ReleaseInfo) {
+        let blocks = github::parse_markdown_blocks(info.release_notes.trim());
+        self.release_notes_blocks_cache
+            .insert(app_id.clone(), blocks);
+        self.release_cache.entries.insert(app_id, info);
+    }
+
+    pub fn ensure_release_notes_cached(&mut self, app_id: &str) {
+        if !self.release_notes_blocks_cache.contains_key(app_id)
+            && let Some(rel) = self.release_cache.entries.get(app_id)
+        {
+            let blocks = github::parse_markdown_blocks(rel.release_notes.trim());
+            self.release_notes_blocks_cache
+                .insert(app_id.to_string(), blocks);
+        }
+    }
+
     pub fn open_details_modal(&mut self, app_id: String) {
         self.open_menu_app = None;
         self.details_tab = DetailsTab::Overview;
         self.modal = ModalState::Details(app_id.clone());
+        self.ensure_release_notes_cached(&app_id);
         self.fetch_readme_for_app(app_id);
     }
 
@@ -621,7 +724,7 @@ impl ShelfApp {
         if !self.readme_cache.contains_key(&app_id)
             && let Some(disk_entry) = storage::load_readme_cache(&self.paths, &app_id)
         {
-            self.readme_cache.insert(app_id.clone(), disk_entry);
+            self.cache_readme(app_id.clone(), disk_entry);
         }
 
         let Some(app) = self.apps.iter().find(|a| a.id == app_id) else {
@@ -735,87 +838,82 @@ impl ShelfApp {
     }
 
     pub fn spawn_icon_fetches(&mut self) {
-        let icons_dir = self.paths.icons_dir.clone();
-        for app in &self.apps {
-            let dest = icons_dir.join(format!("{}.png", app.id));
-            if dest.exists() {
-                continue;
-            }
-            let app_id = app.id.clone();
-            let tx = self.tx.clone();
-            if let Some(url) = app.icon_url.clone().filter(|u| !u.trim().is_empty()) {
-                std::thread::spawn(move || {
-                    if let Ok(path) = github::fetch_and_cache_icon(&url, &dest) {
-                        let _ = tx.send(WorkerEvent::IconCached {
-                            app_id,
-                            path,
-                            discovered_url: None,
-                        });
-                    }
-                });
-            } else if self.icon_discovery_attempted.insert(app.id.clone()) {
-                let repo = app.source.repo().to_string();
-                std::thread::spawn(move || {
-                    if let Some(url) = github::discover_repo_icon_url(&repo)
-                        && let Ok(path) = github::fetch_and_cache_icon(&url, &dest)
-                    {
-                        let _ = tx.send(WorkerEvent::IconCached {
-                            app_id,
-                            path,
-                            discovered_url: Some(url),
-                        });
-                    }
-                });
-            }
+        let tasks = plan_icon_fetches(
+            &self.apps,
+            &self.paths.icons_dir,
+            &mut self.icon_fetches_in_flight,
+            &mut self.icon_discovery_attempted,
+        );
+        if tasks.is_empty() {
+            return;
         }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let api_agent = github::build_api_agent();
+            let probe_agent = github::build_icon_probe_agent();
+            run_bounded_queue(&tasks, MAX_CONCURRENT_NET_WORKERS, |task| {
+                let outcome = match &task.kind {
+                    IconFetchKind::DirectUrl(url) => {
+                        github::fetch_and_cache_icon_with_agent(&api_agent, url, &task.dest)
+                            .ok()
+                            .map(|path| (path, None))
+                    }
+                    IconFetchKind::DiscoverRepo(repo) => github::discover_repo_icon_url_with_agent(
+                        &probe_agent,
+                        repo,
+                    )
+                    .and_then(|url| {
+                        github::fetch_and_cache_icon_with_agent(&api_agent, &url, &task.dest)
+                            .ok()
+                            .map(|path| (path, Some(url)))
+                    }),
+                };
+                if let Some((path, discovered_url)) = outcome {
+                    let _ = tx.send(WorkerEvent::IconCached {
+                        app_id: task.app_id.clone(),
+                        path,
+                        discovered_url,
+                    });
+                } else {
+                    let _ = tx.send(WorkerEvent::IconFetchFailed {
+                        app_id: task.app_id.clone(),
+                    });
+                }
+            });
+        });
     }
 
     pub fn start_check_all_updates(&mut self) {
-        self.start_check_all_updates_impl(true);
+        self.start_check_all_updates_impl(true, true);
     }
 
-    pub fn start_check_all_updates_impl(&mut self, force: bool) {
-        if self.checking_updates {
-            return;
-        }
-        const STARTUP_FRESHNESS_SECS: u64 = 15 * 60;
-        let now = unix_now();
-
-        let apps_to_check: Vec<CatalogApp> = self
-            .apps
-            .iter()
-            .filter(|app| {
-                if force {
-                    return true;
-                }
-                let rel_fresh = self
-                    .release_cache
-                    .entries
-                    .get(&app.id)
-                    .is_some_and(|r| now.saturating_sub(r.checked_at_unix) < STARTUP_FRESHNESS_SECS);
-                let repo_fresh = self
-                    .repo_cache
-                    .entries
-                    .get(&app.id)
-                    .is_some_and(|m| now.saturating_sub(m.checked_at_unix) < STARTUP_FRESHNESS_SECS);
-                !(rel_fresh && repo_fresh)
-            })
-            .cloned()
-            .collect();
+    pub fn start_check_all_updates_impl(&mut self, force: bool, sync_remote: bool) {
+        let plan = plan_refresh_work(
+            force,
+            sync_remote,
+            self.config.enable_community_apps,
+            self.syncing_catalog,
+            self.checking_updates,
+            &self.apps,
+            &self.release_cache,
+            &self.repo_cache,
+            unix_now(),
+        );
 
         let release_cache = self.release_cache.clone();
         let repo_cache = self.repo_cache.clone();
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
 
-        if self.config.enable_community_apps {
+        if plan.start_remote_sync {
             let custom_url = self
                 .config
                 .catalog_url
                 .clone()
                 .filter(|s| !s.trim().is_empty());
             let is_default_feed = custom_url.is_none();
-            let feed_url = custom_url.unwrap_or_else(|| catalog::DEFAULT_COMMUNITY_CATALOG_URL.into());
+            let feed_url =
+                custom_url.unwrap_or_else(|| catalog::DEFAULT_COMMUNITY_CATALOG_URL.into());
 
             self.syncing_catalog = true;
             let tok = token.clone();
@@ -829,35 +927,37 @@ impl ShelfApp {
             });
         }
 
+        let apps_to_check = plan.apps_to_check;
         if apps_to_check.is_empty() {
             return;
         }
 
         self.checking_updates = true;
         std::thread::spawn(move || {
-            std::thread::scope(|scope| {
-                for app in &apps_to_check {
-                    let cached_rel = release_cache.entries.get(&app.id);
-                    let cached_repo = repo_cache.entries.get(&app.id);
-                    let tok = token.as_deref();
-                    let tx_app = tx.clone();
-                    scope.spawn(move || {
-                        let rel_res = github::fetch_latest_release(&app.source, cached_rel, tok)
-                            .map(|o| o.into_info());
-                        let _ = tx_app.send(WorkerEvent::ReleaseChecked {
-                            app_id: app.id.clone(),
-                            outcome: rel_res,
-                        });
+            let agent = github::build_api_agent();
+            run_bounded_queue(&apps_to_check, MAX_CONCURRENT_NET_WORKERS, |app| {
+                let cached_rel = release_cache.entries.get(&app.id);
+                let cached_repo = repo_cache.entries.get(&app.id);
+                let tok = token.as_deref();
+                let rel_res =
+                    github::fetch_latest_release_with_agent(&agent, &app.source, cached_rel, tok)
+                        .map(|o| o.into_info());
+                let _ = tx.send(WorkerEvent::ReleaseChecked {
+                    app_id: app.id.clone(),
+                    outcome: rel_res,
+                });
 
-                        let repo_res =
-                            github::fetch_repo_metadata(app.source.repo(), cached_repo, tok)
-                                .map(|o| o.into_meta());
-                        let _ = tx_app.send(WorkerEvent::RepoMetadataChecked {
-                            app_id: app.id.clone(),
-                            outcome: repo_res,
-                        });
-                    });
-                }
+                let repo_res = github::fetch_repo_metadata_with_agent(
+                    &agent,
+                    app.source.repo(),
+                    cached_repo,
+                    tok,
+                )
+                .map(|o| o.into_meta());
+                let _ = tx.send(WorkerEvent::RepoMetadataChecked {
+                    app_id: app.id.clone(),
+                    outcome: repo_res,
+                });
             });
             let _ = tx.send(WorkerEvent::AllChecksFinished);
         });
@@ -872,14 +972,20 @@ impl ShelfApp {
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let rel_res =
-                github::fetch_latest_release(&app.source, cached_rel.as_ref(), token.as_deref())
-                    .map(|o| o.into_info());
+            let agent = github::build_api_agent();
+            let rel_res = github::fetch_latest_release_with_agent(
+                &agent,
+                &app.source,
+                cached_rel.as_ref(),
+                token.as_deref(),
+            )
+            .map(|o| o.into_info());
             let _ = tx.send(WorkerEvent::ReleaseChecked {
                 app_id: app.id.clone(),
                 outcome: rel_res,
             });
-            let repo_res = github::fetch_repo_metadata(
+            let repo_res = github::fetch_repo_metadata_with_agent(
+                &agent,
                 app.source.repo(),
                 cached_repo.as_ref(),
                 token.as_deref(),
@@ -889,11 +995,15 @@ impl ShelfApp {
                 app_id: app.id,
                 outcome: repo_res,
             });
-            let _ = tx.send(WorkerEvent::AllChecksFinished);
+            let _ = tx.send(WorkerEvent::SingleCheckFinished);
         });
     }
 
     pub fn start_install_or_update(&mut self, app_id: &str) {
+        if self.state_load_failed {
+            self.set_toast(storage::STATE_WRITE_BLOCKED_MSG, true);
+            return;
+        }
         if self.active_jobs.contains_key(app_id) {
             return;
         }
@@ -967,6 +1077,10 @@ impl ShelfApp {
     }
 
     pub fn start_uninstall(&mut self, app_id: &str) {
+        if self.state_load_failed {
+            self.set_toast(storage::STATE_WRITE_BLOCKED_MSG, true);
+            return;
+        }
         if self.active_jobs.contains_key(app_id) {
             return;
         }
@@ -1015,6 +1129,10 @@ impl ShelfApp {
     }
 
     pub fn toggle_desktop_shortcut(&mut self, app_id: &str) {
+        if self.state_load_failed {
+            self.set_toast(storage::STATE_WRITE_BLOCKED_MSG, true);
+            return;
+        }
         let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
             return;
         };
@@ -1025,18 +1143,25 @@ impl ShelfApp {
             self.set_toast("Desktop directory unavailable", true);
             return;
         };
-        let lnk = desk.join(format!("{}.lnk", app.name));
+        let safe_name = sanitize_path_label(&app.name);
+        let lnk = desk.join(format!("{safe_name}.lnk"));
         if lnk.exists() {
             platform::remove_shortcut(&lnk);
             installed.shortcuts.retain(|p| p != &lnk);
-            let _ = storage::save_state(&self.paths, &self.state);
-            self.set_toast(format!("Removed desktop shortcut for {}", app.name), false);
+            if let Err(err) = self.persist_state() {
+                self.set_toast(err, true);
+            } else {
+                self.set_toast(format!("Removed desktop shortcut for {}", app.name), false);
+            }
         } else {
             match platform::create_shortcut(&installed.executable_path, &lnk, &app.tagline) {
                 Ok(()) => {
                     installed.shortcuts.push(lnk);
-                    let _ = storage::save_state(&self.paths, &self.state);
-                    self.set_toast(format!("Created desktop shortcut for {}", app.name), false);
+                    if let Err(err) = self.persist_state() {
+                        self.set_toast(err, true);
+                    } else {
+                        self.set_toast(format!("Created desktop shortcut for {}", app.name), false);
+                    }
                 }
                 Err(err) => self.set_toast(err, true),
             }
@@ -1044,13 +1169,34 @@ impl ShelfApp {
     }
 
     pub fn remove_custom_app(&mut self, app_id: &str) {
-        let is_user = self.config.custom_apps.iter().any(|a| a.id == app_id);
-        if is_user {
-            self.config.custom_apps.retain(|a| a.id != app_id);
-        } else if !self.config.hidden_app_ids.contains(&app_id.to_string()) {
+        if self.config_load_failed {
+            self.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+            return;
+        }
+        if self.active_jobs.contains_key(app_id) {
+            self.set_toast(
+                "Cannot remove an app while an operation is in progress",
+                true,
+            );
+            return;
+        }
+        let prev_custom = self.config.custom_apps.clone();
+        let prev_hidden = self.config.hidden_app_ids.clone();
+        self.config.custom_apps.retain(|a| a.id != app_id);
+        let in_community = self.base_catalog.apps.iter().any(|a| a.id == app_id)
+            || self
+                .remote_catalog
+                .as_ref()
+                .is_some_and(|c| c.apps.iter().any(|a| a.id == app_id));
+        if in_community && !self.config.hidden_app_ids.iter().any(|id| id == app_id) {
             self.config.hidden_app_ids.push(app_id.to_string());
         }
-        let _ = storage::save_config(&self.paths, &self.config);
+        if let Err(err) = self.persist_config() {
+            self.config.custom_apps = prev_custom;
+            self.config.hidden_app_ids = prev_hidden;
+            self.set_toast(err, true);
+            return;
+        }
         self.rebuild_merged_apps();
         self.set_toast("Removed from Shelf", false);
     }
@@ -1086,6 +1232,7 @@ impl ShelfApp {
             message: "Updating Shelf".into(),
         });
         let token = self.config.github_token.clone();
+        let data_dir_override = self.data_dir_override.clone();
         let tx = self.tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
@@ -1093,6 +1240,7 @@ impl ShelfApp {
             let res = self_update::download_and_apply_self_update(
                 &rel,
                 token.as_deref(),
+                data_dir_override.as_deref(),
                 cancel,
                 move |p| {
                     let _ = tx_prog.send(WorkerEvent::ShelfSelfUpdateProgress(p));
@@ -1253,16 +1401,22 @@ impl ShelfApp {
             let _ = this.update_in(cx, |app, _, cx| {
                 match res {
                     Ok(imported) => {
-                        let mut added = 0usize;
-                        for mut entry in imported {
-                            entry.user_added = true;
-                            if app.config.custom_apps.iter().any(|existing| existing.id == entry.id) {
-                                continue;
-                            }
-                            app.config.custom_apps.push(entry);
-                            added += 1;
+                        if app.config_load_failed {
+                            app.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+                            cx.notify();
+                            return;
                         }
-                        if let Err(err) = storage::save_config(&app.paths, &app.config) {
+                        let prev_custom_len = app.config.custom_apps.len();
+                        let prev_hidden = app.config.hidden_app_ids.clone();
+                        let mut added = 0usize;
+                        for entry in imported {
+                            if catalog::register_custom_app(&mut app.config, entry) {
+                                added += 1;
+                            }
+                        }
+                        if let Err(err) = app.persist_config() {
+                            app.config.custom_apps.truncate(prev_custom_len);
+                            app.config.hidden_app_ids = prev_hidden;
                             app.set_toast(err, true);
                         } else {
                             app.rebuild_merged_apps();
@@ -1431,7 +1585,7 @@ impl ShelfApp {
             .justify_between()
             .bg(c(BG_DEEPEST))
             .border_b_1()
-            .border_color(hairline_subtle())
+            .border_color(hairline_default())
             .child(
                 // Unified draggable + double-click-to-maximize titlebar region
                 div()
@@ -1645,7 +1799,7 @@ impl ShelfApp {
                             .w(px(1.))
                             .h(px(20.))
                             .mx(px(4.))
-                            .bg(hairline_subtle()),
+                            .bg(hairline_default()),
                     )
                     .child(
                         div()
@@ -1820,23 +1974,39 @@ impl ShelfApp {
                                         .rounded(px(8.))
                                         .bg(c(BG_DEEPEST))
                                         .border_1()
-                                        .border_color(hairline_subtle())
+                                        .border_color(hairline_default())
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .child(self.render_source_pill("All", SourceFilter::All, cx))
-                                        .child(self.render_source_pill(
-                                            "Community",
-                                            SourceFilter::Community,
-                                            cx,
+                                        .child(render_ink_tab_pill(
+                                            SharedString::from("source-All"),
+                                            "All",
+                                            self.source_filter == SourceFilter::All,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.source_filter = SourceFilter::All;
+                                                cx.notify();
+                                            }),
                                         ))
-                                        .child(self.render_source_pill(
+                                        .child(render_ink_tab_pill(
+                                            SharedString::from("source-Community"),
+                                            "Community",
+                                            self.source_filter == SourceFilter::Community,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.source_filter = SourceFilter::Community;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(render_ink_tab_pill(
+                                            SharedString::from("source-My Apps"),
                                             "My Apps",
-                                            SourceFilter::MyApps,
-                                            cx,
+                                            self.source_filter == SourceFilter::MyApps,
+                                            cx.listener(|app, _, _, cx| {
+                                                app.source_filter = SourceFilter::MyApps;
+                                                cx.notify();
+                                            }),
                                         )),
                                 )
-                                .child(div().w(px(1.)).h(px(16.)).bg(hairline_subtle()))
+                                .child(div().w(px(1.)).h(px(16.)).bg(hairline_default()))
                             })
                             .child(
                                 // Status filter: All | Installed | Updates
@@ -1846,20 +2016,36 @@ impl ShelfApp {
                                     .rounded(px(8.))
                                     .bg(c(BG_DEEPEST))
                                     .border_1()
-                                    .border_color(hairline_subtle())
+                                    .border_color(hairline_default())
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .child(self.render_status_pill("All", StatusFilter::All, cx))
-                                    .child(self.render_status_pill(
-                                        "Installed",
-                                        StatusFilter::Installed,
-                                        cx,
+                                    .child(render_ink_tab_pill(
+                                        SharedString::from("status-All"),
+                                        "All",
+                                        self.status_filter == StatusFilter::All,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.status_filter = StatusFilter::All;
+                                            cx.notify();
+                                        }),
                                     ))
-                                    .child(self.render_status_pill(
+                                    .child(render_ink_tab_pill(
+                                        SharedString::from("status-Installed"),
+                                        "Installed",
+                                        self.status_filter == StatusFilter::Installed,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.status_filter = StatusFilter::Installed;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(render_ink_tab_pill(
+                                        SharedString::from("status-Updates"),
                                         "Updates",
-                                        StatusFilter::Updates,
-                                        cx,
+                                        self.status_filter == StatusFilter::Updates,
+                                        cx.listener(|app, _, _, cx| {
+                                            app.status_filter = StatusFilter::Updates;
+                                            cx.notify();
+                                        }),
                                     )),
                             ),
                     )
@@ -1925,7 +2111,7 @@ impl ShelfApp {
                                     .rounded(px(8.))
                                     .bg(c(BG_DEEPEST))
                                     .border_1()
-                                    .border_color(hairline_subtle())
+                                    .border_color(hairline_default())
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -1948,104 +2134,6 @@ impl ShelfApp {
                         .children(category_pills),
                 )
             })
-    }
-
-    fn render_source_pill(
-        &self,
-        label: &'static str,
-        filter: SourceFilter,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.source_filter == filter;
-        div()
-            .id(SharedString::from(format!("source-{label}")))
-            .h(px(26.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .relative()
-            .when(active, |s| {
-                s.bg(c(BG_RAISED))
-                    .shadow(top_highlight_shadow())
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(px(suite_tokens::ink_tab::INSET))
-                            .right(px(suite_tokens::ink_tab::INSET))
-                            .h(px(suite_tokens::ink_tab::THICKNESS))
-                            .rounded(px(suite_tokens::ink_tab::RADIUS))
-                            .bg(rgb(active_palette().accent)),
-                    )
-            })
-            .text_size(px(12.))
-            .font_weight(if active {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active {
-                c(TEXT_PRIMARY)
-            } else {
-                c(TEXT_SECONDARY)
-            })
-            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.source_filter = filter;
-                cx.notify();
-            }))
-            .child(label)
-    }
-
-    fn render_status_pill(
-        &self,
-        label: &'static str,
-        filter: StatusFilter,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.status_filter == filter;
-        div()
-            .id(SharedString::from(format!("status-{label}")))
-            .h(px(26.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .relative()
-            .when(active, |s| {
-                s.bg(c(BG_RAISED))
-                    .shadow(top_highlight_shadow())
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(px(suite_tokens::ink_tab::INSET))
-                            .right(px(suite_tokens::ink_tab::INSET))
-                            .h(px(suite_tokens::ink_tab::THICKNESS))
-                            .rounded(px(suite_tokens::ink_tab::RADIUS))
-                            .bg(rgb(active_palette().accent)),
-                    )
-            })
-            .text_size(px(12.))
-            .font_weight(if active {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active {
-                c(TEXT_PRIMARY)
-            } else {
-                c(TEXT_SECONDARY)
-            })
-            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-            .cursor_pointer()
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.status_filter = filter;
-                cx.notify();
-            }))
-            .child(label)
     }
 
     fn render_category_pill(
@@ -2269,7 +2357,7 @@ impl ShelfApp {
             .justify_between()
             .bg(c(BG_DEEPEST))
             .border_t_1()
-            .border_color(hairline_subtle())
+            .border_color(hairline_default())
             .text_size(px(12.))
             .text_color(c(TEXT_MUTED))
             .child(
@@ -2334,7 +2422,7 @@ impl ShelfApp {
                         "{installed_count} installed · {}",
                         format_bytes(self.managed_disk_bytes)
                     ))
-                    .child(div().w(px(1.)).h(px(12.)).bg(hairline_subtle()))
+                    .child(div().w(px(1.)).h(px(12.)).bg(hairline_default()))
                     .child(
                         div()
                             .id("status-github")
@@ -2409,10 +2497,20 @@ impl ShelfApp {
 
 impl Render for ShelfApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.chrome_applied || refresh_system_theme() {
-            configure_gpui_theme(cx);
-            platform::apply_dark_window_chrome(window, is_light(), active_palette());
-            self.chrome_applied = true;
+        let now = Instant::now();
+        if should_poll_theme(
+            self.chrome_applied,
+            self.last_theme_check,
+            now,
+            THEME_POLL_INTERVAL,
+        ) {
+            self.last_theme_check = Some(now);
+            let changed = refresh_system_theme();
+            if !self.chrome_applied || changed {
+                configure_gpui_theme(cx);
+                platform::apply_dark_window_chrome(window, is_light(), active_palette());
+                self.chrome_applied = true;
+            }
         }
 
         div()
@@ -2452,5 +2550,401 @@ impl Render for ShelfApp {
             )
             .children(self.render_toast(cx))
             .children(modals::render_modal(self, window, cx))
+    }
+}
+
+fn render_ink_tab_pill(
+    id: SharedString,
+    label: &'static str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .relative()
+        .when(active, |s| {
+            s.bg(c(BG_RAISED)).shadow(top_highlight_shadow()).child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(suite_tokens::ink_tab::INSET))
+                    .right(px(suite_tokens::ink_tab::INSET))
+                    .h(px(suite_tokens::ink_tab::THICKNESS))
+                    .rounded(px(suite_tokens::ink_tab::RADIUS))
+                    .bg(rgb(active_palette().accent)),
+            )
+        })
+        .text_size(px(12.))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            c(TEXT_PRIMARY)
+        } else {
+            c(TEXT_SECONDARY)
+        })
+        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
+}
+
+fn should_poll_theme(
+    chrome_applied: bool,
+    last_check: Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    if !chrome_applied {
+        return true;
+    }
+    match last_check {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= interval,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IconFetchKind {
+    DirectUrl(String),
+    DiscoverRepo(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IconFetchTask {
+    app_id: String,
+    dest: PathBuf,
+    kind: IconFetchKind,
+}
+
+fn plan_icon_fetches(
+    apps: &[CatalogApp],
+    icons_dir: &Path,
+    in_flight: &mut BTreeSet<String>,
+    discovery_attempted: &mut BTreeSet<String>,
+) -> Vec<IconFetchTask> {
+    let mut tasks = Vec::new();
+    for app in apps {
+        if !is_valid_app_id(&app.id) || in_flight.contains(&app.id) {
+            continue;
+        }
+        let dest = icons_dir.join(format!("{}.png", app.id));
+        if dest.exists() {
+            continue;
+        }
+        if let Some(url) = app
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            in_flight.insert(app.id.clone());
+            tasks.push(IconFetchTask {
+                app_id: app.id.clone(),
+                dest,
+                kind: IconFetchKind::DirectUrl(url.to_string()),
+            });
+        } else if discovery_attempted.insert(app.id.clone()) {
+            in_flight.insert(app.id.clone());
+            tasks.push(IconFetchTask {
+                app_id: app.id.clone(),
+                dest,
+                kind: IconFetchKind::DiscoverRepo(app.source.repo().to_string()),
+            });
+        }
+    }
+    tasks
+}
+
+fn run_bounded_queue<T: Sync, F: Fn(&T) + Sync>(items: &[T], max_workers: usize, work: F) {
+    if items.is_empty() {
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let workers = items.len().min(max_workers.max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    work(&items[idx]);
+                }
+            });
+        }
+    });
+}
+
+#[derive(Debug, Default)]
+struct RefreshPlan {
+    start_remote_sync: bool,
+    apps_to_check: Vec<CatalogApp>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_refresh_work(
+    force: bool,
+    sync_remote: bool,
+    enable_community_apps: bool,
+    syncing_catalog: bool,
+    checking_updates: bool,
+    apps: &[CatalogApp],
+    release_cache: &ReleaseCache,
+    repo_cache: &RepoCache,
+    now: u64,
+) -> RefreshPlan {
+    const STARTUP_FRESHNESS_SECS: u64 = 15 * 60;
+    let start_remote_sync = sync_remote && enable_community_apps && !syncing_catalog;
+    let apps_to_check = if checking_updates {
+        Vec::new()
+    } else {
+        apps.iter()
+            .filter(|app| {
+                if force {
+                    return true;
+                }
+                let rel_fresh = release_cache.entries.get(&app.id).is_some_and(|r| {
+                    now.saturating_sub(r.checked_at_unix) < STARTUP_FRESHNESS_SECS
+                });
+                let repo_fresh = repo_cache.entries.get(&app.id).is_some_and(|m| {
+                    now.saturating_sub(m.checked_at_unix) < STARTUP_FRESHNESS_SECS
+                });
+                !(rel_fresh && repo_fresh)
+            })
+            .cloned()
+            .collect()
+    };
+    RefreshPlan {
+        start_remote_sync,
+        apps_to_check,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        IconFetchKind, plan_icon_fetches, plan_refresh_work, run_bounded_queue, should_poll_theme,
+    };
+    use shelf::core::model::{
+        AppSource, CatalogApp, InstallKind, ReleaseCache, ReleaseInfo, RepoCache, RepoMetadata,
+    };
+    use std::{
+        collections::BTreeSet,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    fn sample_app(id: &str) -> CatalogApp {
+        CatalogApp {
+            id: id.into(),
+            name: id.into(),
+            tagline: "desc".into(),
+            author: "owner".into(),
+            category: "Utilities".into(),
+            accent: "#58A6FF".into(),
+            icon_url: None,
+            homepage: None,
+            source: AppSource::GithubRelease {
+                repo: format!("owner/{id}"),
+                asset_patterns: vec![],
+                exclude_patterns: vec![],
+                checksum_patterns: vec![],
+                executable: None,
+                install_kind: InstallKind::Auto,
+                silent_args: None,
+            },
+            user_added: false,
+        }
+    }
+
+    fn fresh_release(id: &str, now: u64) -> ReleaseInfo {
+        ReleaseInfo {
+            repo: format!("owner/{id}"),
+            tag_name: "v1.0.0".into(),
+            version: "1.0.0".into(),
+            published_at: None,
+            release_notes: String::new(),
+            html_url: String::new(),
+            selected_asset: None,
+            checksum_asset: None,
+            detected_kind: InstallKind::Auto,
+            total_downloads: 0,
+            windows_assets: Vec::new(),
+            etag: None,
+            checked_at_unix: now,
+        }
+    }
+
+    fn fresh_repo(id: &str, now: u64) -> RepoMetadata {
+        RepoMetadata {
+            repo: format!("owner/{id}"),
+            checked_at_unix: now,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remote_catalog_sync_does_not_retrigger_itself() {
+        let now = 10_000;
+        let app = sample_app("tool");
+        let mut rel_cache = ReleaseCache::default();
+        let mut repo_cache = RepoCache::default();
+        rel_cache
+            .entries
+            .insert("tool".into(), fresh_release("tool", now));
+        repo_cache
+            .entries
+            .insert("tool".into(), fresh_repo("tool", now));
+
+        // Startup with fresh cache syncs remote catalog once and skips app checks.
+        let startup = plan_refresh_work(
+            false,
+            true,
+            true,
+            false,
+            false,
+            std::slice::from_ref(&app),
+            &rel_cache,
+            &repo_cache,
+            now,
+        );
+        assert!(startup.start_remote_sync);
+        assert!(startup.apps_to_check.is_empty());
+
+        // Follow-up after RemoteCatalogSynced must never schedule another remote catalog sync.
+        let after_sync = plan_refresh_work(
+            false,
+            false,
+            true,
+            false,
+            false,
+            std::slice::from_ref(&app),
+            &rel_cache,
+            &repo_cache,
+            now,
+        );
+        assert!(!after_sync.start_remote_sync);
+        assert!(after_sync.apps_to_check.is_empty());
+
+        // Duplicate sync while in-flight is suppressed.
+        let inflight = plan_refresh_work(
+            true,
+            true,
+            true,
+            true,
+            false,
+            std::slice::from_ref(&app),
+            &rel_cache,
+            &repo_cache,
+            now,
+        );
+        assert!(!inflight.start_remote_sync);
+
+        // New uncached app discovered by remote sync is checked without re-syncing catalog.
+        let new_app = sample_app("newtool");
+        let apps = vec![app, new_app];
+        let after_new = plan_refresh_work(
+            false,
+            false,
+            true,
+            false,
+            false,
+            &apps,
+            &rel_cache,
+            &repo_cache,
+            now,
+        );
+        assert!(!after_new.start_remote_sync);
+        assert_eq!(after_new.apps_to_check.len(), 1);
+        assert_eq!(after_new.apps_to_check[0].id, "newtool");
+
+        // No app checks are scheduled while checking_updates is already true.
+        let busy = plan_refresh_work(
+            true,
+            false,
+            true,
+            false,
+            true,
+            &apps,
+            &rel_cache,
+            &repo_cache,
+            now,
+        );
+        assert!(!busy.start_remote_sync);
+        assert!(busy.apps_to_check.is_empty());
+    }
+
+    #[test]
+    fn bounded_queue_caps_parallel_workers_and_processes_all_items() {
+        let items: Vec<usize> = (0..16).collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let processed = AtomicUsize::new(0);
+        let visited: Vec<AtomicUsize> = (0..items.len()).map(|_| AtomicUsize::new(0)).collect();
+
+        run_bounded_queue(&items, 4, |&item| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            visited[item].fetch_add(1, Ordering::SeqCst);
+            processed.fetch_add(1, Ordering::SeqCst);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        assert_eq!(processed.load(Ordering::SeqCst), items.len());
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        assert!(visited.iter().all(|v| v.load(Ordering::SeqCst) == 1));
+    }
+
+    #[test]
+    fn plan_icon_fetches_deduplicates_in_flight_and_discovery() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut direct = sample_app("direct-app");
+        direct.icon_url = Some("https://example.com/icon.png".into());
+        let discover = sample_app("discover-app");
+        let apps = vec![direct, discover];
+        let mut in_flight = BTreeSet::new();
+        let mut discovered = BTreeSet::new();
+
+        let first = plan_icon_fetches(&apps, tmp.path(), &mut in_flight, &mut discovered);
+        assert_eq!(first.len(), 2);
+        assert!(matches!(first[0].kind, IconFetchKind::DirectUrl(_)));
+        assert!(matches!(first[1].kind, IconFetchKind::DiscoverRepo(_)));
+
+        // Second call while both are in-flight schedules zero duplicate tasks.
+        let second = plan_icon_fetches(&apps, tmp.path(), &mut in_flight, &mut discovered);
+        assert!(second.is_empty());
+
+        // Completing both clears in-flight: direct URL may retry, discovery stays suppressed.
+        in_flight.clear();
+        let retry = plan_icon_fetches(&apps, tmp.path(), &mut in_flight, &mut discovered);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].app_id, "direct-app");
+    }
+
+    #[test]
+    fn theme_polling_is_throttled_after_initial_apply() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(3);
+
+        assert!(should_poll_theme(false, None, t0, interval));
+        assert!(should_poll_theme(false, Some(t0), t0, interval));
+        assert!(should_poll_theme(true, None, t0, interval));
+        assert!(!should_poll_theme(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(2999),
+            interval
+        ));
+        assert!(should_poll_theme(true, Some(t0), t0 + interval, interval));
     }
 }

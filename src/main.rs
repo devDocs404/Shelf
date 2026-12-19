@@ -2,7 +2,7 @@
 
 mod ui;
 
-use std::path::PathBuf;
+use std::time::Duration;
 
 fn attach_console() {
     #[cfg(windows)]
@@ -24,19 +24,28 @@ fn main() -> std::process::ExitCode {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         attach_console();
-        println!("Shelf v{} — Standalone Rust App Launcher", shelf::core::self_update::current_version());
-        println!("Usage: shelf.exe [--version] [--cleanup-old] [--data-dir <path>]");
+        println!(
+            "Shelf v{} — Standalone Rust App Launcher",
+            shelf::core::self_update::current_version()
+        );
+        println!(
+            "Usage: shelf.exe [--version] [--cleanup-old] [--wait-pid <pid>] [--data-dir <path>]"
+        );
         return std::process::ExitCode::SUCCESS;
     }
 
-    shelf::core::self_update::cleanup_old_binary();
+    let cli = shelf::core::self_update::parse_cli_args(&args);
+    if let Some(pid) = cli.wait_pid {
+        shelf::platform::wait_for_process_exit(pid, Duration::from_secs(15));
+    }
 
-    let data_dir = args
-        .windows(2)
-        .find(|w| w[0] == "--data-dir")
-        .map(|w| PathBuf::from(&w[1]));
+    if cli.cleanup_old {
+        shelf::core::self_update::cleanup_old_binary_with_retry();
+    } else {
+        shelf::core::self_update::cleanup_old_binary();
+    }
 
-    let _single_instance = if data_dir.is_none() {
+    let _single_instance = if cli.data_dir.is_none() {
         match shelf::platform::acquire_single_instance() {
             Ok(Some(guard)) => Some(guard),
             Ok(None) => return std::process::ExitCode::SUCCESS,
@@ -46,7 +55,7 @@ fn main() -> std::process::ExitCode {
         None
     };
 
-    if let Err(err) = ui::run(data_dir) {
+    if let Err(err) = ui::run(cli.data_dir) {
         attach_console();
         eprintln!("Could not start Shelf: {err}");
         return std::process::ExitCode::FAILURE;

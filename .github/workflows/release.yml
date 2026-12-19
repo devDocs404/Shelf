@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v0.1.0)"
         required: false
-        default: "v0.1.1"
+        default: "v0.1.2"
 
 permissions:
   contents: write
@@ -38,6 +38,8 @@ jobs:
 
       - name: Package Release Assets
         shell: pwsh
+        env:
+          EXPECTED_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: ./scripts/package.ps1 -SkipBuild
 
       - name: Verify Windows Installer

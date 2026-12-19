@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - 'catalog/community.json'
+      - 'catalog/schema.json'
 
 jobs:
   validate:
@@ -16,33 +17,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate community.json structure and rules
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: |
+      - name: Install jsonschema validator
+        run: python3 -m pip install --quiet jsonschema
+      - name: Validate community.json against schema.json and semantic rules
+        run: |
           python3 - <<'PY'
-          import json, re
+          import json
+          from jsonschema import Draft7Validator
 
+          with open("catalog/schema.json", "r", encoding="utf-8") as f:
+              schema = json.load(f)
           with open("catalog/community.json", "r", encoding="utf-8") as f:
               data = json.load(f)
 
-          assert isinstance(data.get("version"), int) and data["version"] >= 1, "Invalid version"
-          assert isinstance(data.get("name"), str) and data["name"].strip(), "Invalid name"
-          apps = data.get("apps")
-          assert isinstance(apps, list) and len(apps) > 0, "apps must be a non-empty list"
+          Draft7Validator.check_schema(schema)
+          validator = Draft7Validator(schema)
+          errors = sorted(validator.iter_errors(data), key=lambda e: list(e.absolute_path))
+          if errors:
+              details = "\n".join(
+                  f"  - {'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}"
+                  for e in errors
+              )
+              raise SystemExit(f"Schema validation failed:\n{details}")
+
+          apps = data["apps"]
+          assert len(apps) > 0, "apps must be a non-empty list"
 
           seen_ids = set()
           for app in apps:
               app_id = app["id"]
-              assert re.match(r"^[a-z0-9-]+$", app_id), f"Invalid app id: {app_id}"
               assert app_id not in seen_ids, f"Duplicate app id: {app_id}"
               seen_ids.add(app_id)
               assert not app.get("user_added", False), f"Community app {app_id} must not set user_added=true"
-              assert re.match(r"^#[0-9A-Fa-f]{6}$", app["accent"]), f"Invalid accent hex on {app_id}"
-              src = app["source"]
-              assert src["type"] == "github_release", f"Unsupported source type on {app_id}"
-              assert re.match(r"^[^/\s]+/[^/\s]+$", src["repo"]), f"Invalid repo slug on {app_id}"
+              for field in ("icon_url", "homepage"):
+                  val = app.get(field)
+                  if val is not None:
+                      assert val.startswith("https://"), f"{app_id}.{field} must use https://"
 
-          print(f"Validated {len(apps)} community catalog entries cleanly.")
+          print(f"Validated {len(apps)} community catalog entries against catalog/schema.json.")
           PY

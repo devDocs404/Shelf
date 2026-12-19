@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+};
 
 /// Top-level catalog JSON document (embedded starter or remote sync).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -14,9 +17,6 @@ pub struct Catalog {
 pub struct CatalogApp {
     pub id: String,
     pub name: String,
-    /// Optional character index splitting the title into primary + accent-tinted suffix.
-    #[serde(default)]
-    pub accent_split: Option<usize>,
     pub tagline: String,
     pub author: String,
     pub category: String,
@@ -92,6 +92,8 @@ impl AppSource {
 pub struct ReleaseAsset {
     pub name: String,
     pub download_url: String,
+    #[serde(default)]
+    pub api_url: Option<String>,
     pub size: u64,
     #[serde(default)]
     pub content_type: Option<String>,
@@ -133,7 +135,6 @@ pub struct RepoMetadata {
     pub repo: String,
     pub stars: u64,
     pub forks: u64,
-    pub open_issues: u64,
     pub license: Option<String>,
     pub language: Option<String>,
     pub topics: Vec<String>,
@@ -248,18 +249,6 @@ pub enum TaskPhase {
     Uninstalling,
 }
 
-impl TaskPhase {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Downloading => "Downloading",
-            Self::Verifying => "Verifying SHA-256",
-            Self::Extracting => "Extracting",
-            Self::Installing => "Installing",
-            Self::Uninstalling => "Uninstalling",
-        }
-    }
-}
-
 /// Progress snapshot emitted from background workers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskProgress {
@@ -318,15 +307,19 @@ pub fn parse_semver_loose(raw: &str) -> Option<semver::Version> {
         None => (stripped, ""),
     };
 
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.parse::<u64>().is_err()) {
+    let nums: Vec<u64> = core
+        .split('.')
+        .map(|p| p.parse::<u64>())
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if nums.is_empty() || nums.len() > 3 {
         return None;
     }
 
-    let normalized = match parts.len() {
-        1 => format!("{}.0.0{rest}", parts[0]),
-        2 => format!("{}.{}.0{rest}", parts[0], parts[1]),
-        3 => format!("{}.{}.{}{rest}", parts[0], parts[1], parts[2]),
+    let normalized = match nums.as_slice() {
+        [major] => format!("{major}.0.0{rest}"),
+        [major, minor] => format!("{major}.{minor}.0{rest}"),
+        [major, minor, patch] => format!("{major}.{minor}.{patch}{rest}"),
         _ => return None,
     };
 
@@ -421,6 +414,261 @@ pub fn format_short_date(iso: &str) -> String {
     trimmed.chars().take(10).collect()
 }
 
+fn is_windows_reserved_stem(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or(s).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Returns true if `id` is a safe single path segment with no separators or reserved Windows names.
+pub fn is_valid_app_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !is_windows_reserved_stem(id)
+}
+
+pub fn validate_app_id(id: &str) -> Result<&str, String> {
+    if is_valid_app_id(id) {
+        Ok(id)
+    } else {
+        Err(format!("Invalid app ID: {id:?}"))
+    }
+}
+
+/// Validates that `raw` is a safe single Windows filename (no traversal, separators, or reserved names).
+pub fn validate_filename(raw: &str) -> Result<&str, String> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw == "."
+        || raw == ".."
+        || raw.ends_with('.')
+        || raw.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        || is_windows_reserved_stem(raw)
+    {
+        return Err(format!("Invalid file name: {raw:?}"));
+    }
+    let mut comps = Path::new(raw).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(raw),
+        _ => Err(format!("Invalid file name: {raw:?}")),
+    }
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 100
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Validates a bare `owner/repo` slug (no scheme, extra path segments, whitespace, or traversal).
+pub fn validate_repo_slug(repo: &str) -> Result<(), String> {
+    if repo.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("Invalid GitHub repository slug: {repo:?}"));
+    }
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(format!("Invalid GitHub repository slug: {repo:?}"));
+    };
+    if name.contains('/') || !is_valid_repo_segment(owner) || !is_valid_repo_segment(name) {
+        return Err(format!("Invalid GitHub repository slug: {repo:?}"));
+    }
+    Ok(())
+}
+
+/// Normalizes `owner/repo` or `https://github.com/owner/repo(.git)` into a validated `owner/repo`.
+pub fn normalize_repo_slug(input: &str) -> Result<String, String> {
+    let mut s = input.trim();
+    if s.is_empty() {
+        return Err("Repository cannot be empty".into());
+    }
+    if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("Invalid GitHub repository slug: {input:?}"));
+    }
+    let mut had_prefix = false;
+    for prefix in [
+        "https://github.com/",
+        "http://github.com/",
+        "github.com/",
+        "git@github.com:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            had_prefix = true;
+            break;
+        }
+    }
+    let s = s.trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 || (!had_prefix && parts.len() != 2) {
+        return Err("Use 'owner/repo' or a GitHub repository URL".into());
+    }
+    if !is_valid_repo_segment(parts[0]) || !is_valid_repo_segment(parts[1]) {
+        return Err(format!("Invalid GitHub repository slug: {input:?}"));
+    }
+    Ok(format!("{}/{}", parts[0], parts[1]))
+}
+
+/// Derives a valid app ID (<= 120 bytes, never a reserved Windows device name) from a repo name.
+pub fn make_safe_app_id(raw_name: &str) -> String {
+    let mut id: String = raw_name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if id.len() > 120 {
+        id.truncate(120);
+        id = id.trim_end_matches('-').to_string();
+    }
+    if id.is_empty() {
+        "custom-app".into()
+    } else if !is_valid_app_id(&id) {
+        format!("app-{id}")
+    } else {
+        id
+    }
+}
+
+/// Returns a valid app ID <= 128 bytes that does not collide with `exists`.
+pub fn unique_valid_app_id(base: &str, exists: impl Fn(&str) -> bool) -> String {
+    let seed = if is_valid_app_id(base) {
+        base.to_string()
+    } else {
+        make_safe_app_id(base)
+    };
+    if !exists(&seed) {
+        return seed;
+    }
+    let with_suffix = |suffix: &str| {
+        let max_prefix = 128usize.saturating_sub(suffix.len());
+        let end = seed.len().min(max_prefix);
+        let prefix = seed[..end].trim_end_matches('-');
+        let prefix = if prefix.is_empty() { "app" } else { prefix };
+        format!("{prefix}{suffix}")
+    };
+    let first = with_suffix("-custom");
+    if !exists(&first) {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = with_suffix(&format!("-custom-{n}"));
+        if !exists(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+/// Validates a native installer silent flag (rejects property assignments, paths, URLs, and MSI action flags).
+pub fn validate_silent_arg(arg: &str) -> Result<&str, String> {
+    if arg.len() < 2
+        || arg.len() > 32
+        || !matches!(arg.as_bytes()[0], b'/' | b'-')
+        || !arg
+            .bytes()
+            .skip(1)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !arg.bytes().skip(1).any(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!("Rejected unsafe installer argument: {arg:?}"));
+    }
+    let flag = arg[1..].to_ascii_lowercase();
+    if matches!(
+        flag.as_str(),
+        "i" | "x" | "a" | "j" | "p" | "f" | "y" | "z" | "u"
+    ) {
+        return Err(format!("Rejected unsafe installer flag: {arg:?}"));
+    }
+    Ok(arg)
+}
+
+/// Sanitizes a human-readable app name for `.lnk` shortcut stems and fallback folder names.
+pub fn sanitize_path_label(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(['.', ' ']);
+    if trimmed.is_empty() || is_windows_reserved_stem(trimmed) {
+        "App".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Validates untrusted catalog app fields used to construct filesystem paths, URLs, or installer flags.
+pub fn validate_catalog_app(app: &CatalogApp) -> Result<(), String> {
+    validate_app_id(&app.id)?;
+    let AppSource::GithubRelease {
+        repo,
+        executable,
+        silent_args,
+        ..
+    } = &app.source;
+    validate_repo_slug(repo)?;
+    if let Some(exe) = executable.as_deref().filter(|s| !s.is_empty()) {
+        validate_filename(exe)?;
+    }
+    if let Some(args) = silent_args {
+        for arg in args {
+            validate_silent_arg(arg)?;
+        }
+    }
+    if let Some(icon_url) = app.icon_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        super::github::validate_https_url(icon_url)?;
+    }
+    Ok(())
+}
+
+/// Validates every entry in a catalog document before caching or merging.
+pub fn validate_catalog(catalog: &Catalog) -> Result<(), String> {
+    for app in &catalog.apps {
+        validate_catalog_app(app)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,6 +691,10 @@ mod tests {
             parse_semver_loose("release-2.1.0-rc.1").unwrap().to_string(),
             "2.1.0-rc.1"
         );
+        assert_eq!(
+            parse_semver_loose("v2026.03.05"),
+            Some(semver::Version::new(2026, 3, 5))
+        );
     }
 
     #[test]
@@ -451,6 +703,9 @@ mod tests {
         assert!(is_update_available("0.2.0-rc.1", "0.2.0"));
         assert!(!is_update_available("0.10.0", "v0.9.2"));
         assert!(!is_update_available("0.2.3", "v0.2.3"));
+        assert!(!is_update_available("2026.03.05", "v2026.3.5"));
+        assert!(!is_update_available("2026.04.01", "v2026.03.05"));
+        assert!(is_update_available("2026.03.05", "v2026.04.01"));
     }
 
     #[test]
@@ -460,5 +715,137 @@ mod tests {
         assert_eq!(format_compact_count(125_400), "125.4k");
         assert_eq!(format_compact_count(2_350_000), "2.4m");
         assert_eq!(format_short_date("2026-11-12T18:30:00Z"), "2026-11-12");
+    }
+
+    #[test]
+    fn validates_app_ids_filenames_and_path_labels() {
+        let max_id = "a".repeat(128);
+        let too_long_id = "a".repeat(129);
+        assert!(is_valid_app_id("flow-launcher"));
+        assert!(is_valid_app_id("My_App_2"));
+        assert!(is_valid_app_id(&max_id));
+        for bad in [
+            "",
+            "../docs",
+            r"..\evil",
+            r"C:\Users\x\Desktop",
+            "foo/bar",
+            "..",
+            "CON",
+            "con",
+            "COM1",
+            "lpt9",
+            "nul.exe",
+            "-bad",
+            "app\0id",
+            too_long_id.as_str(),
+        ] {
+            assert!(!is_valid_app_id(bad), "id should be rejected: {bad:?}");
+        }
+
+        assert_eq!(validate_filename("app.exe"), Ok("app.exe"));
+        assert_eq!(validate_filename("My-App_1.0.zip"), Ok("My-App_1.0.zip"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.exe",
+            r"sub\app.exe",
+            r"\absolute.exe",
+            "C:evil.exe",
+            "app.exe.",
+            "app.exe ",
+            " app.exe",
+            "CON",
+            "CON .exe",
+            "nul.exe",
+            "a:b.exe",
+            "app\0.exe",
+        ] {
+            assert!(
+                validate_filename(bad).is_err(),
+                "filename should be rejected: {bad:?}"
+            );
+        }
+
+        assert_eq!(sanitize_path_label("Flow Launcher"), "Flow Launcher");
+        assert_eq!(sanitize_path_label("PowerToys"), "PowerToys");
+        assert_eq!(sanitize_path_label(r"..\..\Startup\evil"), "Startup evil");
+        assert_eq!(sanitize_path_label("CON"), "App");
+        assert_eq!(sanitize_path_label("CON .bar"), "App");
+        assert_eq!(sanitize_path_label("..."), "App");
+    }
+
+    #[test]
+    fn validates_repo_slugs_safe_ids_and_silent_args() {
+        assert_eq!(
+            normalize_repo_slug("Flow-Launcher/Flow.Launcher").unwrap(),
+            "Flow-Launcher/Flow.Launcher"
+        );
+        assert_eq!(
+            normalize_repo_slug("https://github.com/devDocs404/Forma.git").unwrap(),
+            "devDocs404/Forma"
+        );
+        for bad in [
+            "../user#",
+            "../..",
+            "owner/repo?x=1",
+            "owner/repo/extra",
+            "https://evil.com/a/b",
+            "https://github.com/owner/repo/foo\r\nbar",
+        ] {
+            assert!(
+                normalize_repo_slug(bad).is_err(),
+                "repo slug should be rejected: {bad:?}"
+            );
+        }
+
+        assert!(validate_repo_slug("owner/repo").is_ok());
+        assert!(validate_repo_slug("Flow-Launcher/Flow.Launcher").is_ok());
+        for bad in [
+            "https://github.com/owner/repo",
+            "owner/repo/extra",
+            "../user#",
+            "owner/repo ",
+        ] {
+            assert!(
+                validate_repo_slug(bad).is_err(),
+                "strict repo slug should be rejected: {bad:?}"
+            );
+        }
+
+        assert_eq!(make_safe_app_id("con"), "app-con");
+        let long_base = "a".repeat(125);
+        let dedup = unique_valid_app_id(&long_base, |cand| cand == long_base);
+        assert!(dedup.len() <= 128);
+        assert!(is_valid_app_id(&dedup));
+
+        for ok in [
+            "/S",
+            "/VERYSILENT",
+            "/quiet",
+            "/norestart",
+            "/SP-",
+            "--silent",
+            "-q",
+        ] {
+            assert_eq!(validate_silent_arg(ok), Ok(ok));
+        }
+        for bad in [
+            r"TRANSFORMS=\\evil\x.mst",
+            "/i",
+            "/y",
+            "https://evil.com/a.msi",
+            r"/DIR=C:\x",
+            "/S & calc",
+            "--",
+            "/-",
+            "---",
+        ] {
+            assert!(
+                validate_silent_arg(bad).is_err(),
+                "silent arg should be rejected: {bad:?}"
+            );
+        }
     }
 }

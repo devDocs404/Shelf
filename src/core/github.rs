@@ -71,6 +71,8 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    url: Option<String>,
     size: u64,
     #[serde(default)]
     content_type: Option<String>,
@@ -101,8 +103,6 @@ struct GhRepo {
     #[serde(default)]
     forks_count: u64,
     #[serde(default)]
-    open_issues_count: u64,
-    #[serde(default)]
     language: Option<String>,
     #[serde(default)]
     topics: Vec<String>,
@@ -122,6 +122,7 @@ struct GhOwner {
 pub fn build_api_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(25)))
         .build();
@@ -131,56 +132,111 @@ pub fn build_api_agent() -> ureq::Agent {
 pub fn build_download_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_body(Some(Duration::from_secs(600)))
         .build();
     config.into()
 }
 
+pub fn build_icon_probe_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build();
+    config.into()
+}
+
+/// Parses and validates an HTTPS URL without control characters, whitespace, or userinfo.
+pub fn validate_https_url(url: &str) -> Result<ureq::http::Uri, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL is empty".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid whitespace or control characters".into());
+    }
+    let uri = ureq::http::Uri::try_from(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return Err("Only https:// URLs are allowed".into());
+    }
+    if uri.host().is_none_or(str::is_empty) {
+        return Err("URL is missing a host".into());
+    }
+    if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err("URL userinfo is not allowed".into());
+    }
+    Ok(uri)
+}
+
+/// Returns true only for exact HTTPS GitHub API (and optionally raw CDN) hosts on port 443.
+pub fn is_github_token_host(url: &str, allow_raw: bool) -> bool {
+    let Ok(uri) = validate_https_url(url) else {
+        return false;
+    };
+    if !uri.port_u16().is_none_or(|p| p == 443) {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("api.github.com")
+        || (allow_raw && host.eq_ignore_ascii_case("raw.githubusercontent.com"))
+}
+
+/// Resolves the download URL for a release asset. When a GitHub token is present and the asset
+/// exposes a valid `api.github.com` asset URL, returns `(api_url, true)` so private release
+/// assets can be fetched with `Accept: application/octet-stream`.
+pub fn resolve_asset_download<'a>(asset: &'a ReleaseAsset, token: Option<&str>) -> (&'a str, bool) {
+    let has_token = token.map(str::trim).is_some_and(|s| !s.is_empty());
+    if has_token
+        && let Some(api) = asset
+            .api_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && is_github_token_host(api, false)
+    {
+        return (api, true);
+    }
+    (asset.download_url.trim(), false)
+}
+
 pub fn host_arch() -> &'static str {
     std::env::consts::ARCH
 }
 
-/// Normalizes `owner/repo` or `https://github.com/owner/repo(.git)` into `owner/repo`.
-pub fn normalize_repo_slug(input: &str) -> Result<String, String> {
-    let mut s = input.trim();
-    if s.is_empty() {
-        return Err("Repository cannot be empty".into());
-    }
-    for prefix in [
-        "https://github.com/",
-        "http://github.com/",
-        "github.com/",
-        "git@github.com:",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
-            break;
-        }
-    }
-    let s = s.trim_end_matches('/').trim_end_matches(".git");
-    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 2 {
-        return Err("Use 'owner/repo' or a GitHub repository URL".into());
-    }
-    Ok(format!("{}/{}", parts[0], parts[1]))
-}
+pub use super::model::normalize_repo_slug;
 
 pub fn fetch_latest_release(
     source: &AppSource,
     cached: Option<&ReleaseInfo>,
     token: Option<&str>,
 ) -> Result<ReleaseFetchOutcome, String> {
+    let agent = build_api_agent();
+    fetch_latest_release_with_agent(&agent, source, cached, token)
+}
+
+pub fn fetch_latest_release_with_agent(
+    agent: &ureq::Agent,
+    source: &AppSource,
+    cached: Option<&ReleaseInfo>,
+    token: Option<&str>,
+) -> Result<ReleaseFetchOutcome, String> {
     let AppSource::GithubRelease { repo, .. } = source;
     let slug = normalize_repo_slug(repo)?;
-    let agent = build_api_agent();
 
     let latest_url = format!("https://api.github.com/repos/{slug}/releases/latest");
     let etag = cached
         .filter(|c| c.repo.eq_ignore_ascii_case(&slug))
         .and_then(|c| c.etag.as_deref());
 
-    let (status, resp_etag, body) = call_github_json(&agent, &latest_url, etag, token)?;
+    let (status, resp_etag, body) = call_github_json(agent, &latest_url, etag, token)?;
 
     if status == 304
         && let Some(mut prev) = cached.cloned()
@@ -192,7 +248,7 @@ pub fn fetch_latest_release(
     let (final_status, final_etag, final_body) = if status == 404 {
         // Fallback when a repo only has prereleases.
         let list_url = format!("https://api.github.com/repos/{slug}/releases?per_page=1");
-        let (st, et, bd) = call_github_json(&agent, &list_url, None, token)?;
+        let (st, et, bd) = call_github_json(agent, &list_url, None, token)?;
         if st != 200 {
             return Err(format_github_error(st, &slug, &bd));
         }
@@ -274,14 +330,23 @@ pub fn fetch_repo_metadata(
     cached: Option<&RepoMetadata>,
     token: Option<&str>,
 ) -> Result<RepoFetchOutcome, String> {
-    let slug = normalize_repo_slug(repo)?;
     let agent = build_api_agent();
+    fetch_repo_metadata_with_agent(&agent, repo, cached, token)
+}
+
+pub fn fetch_repo_metadata_with_agent(
+    agent: &ureq::Agent,
+    repo: &str,
+    cached: Option<&RepoMetadata>,
+    token: Option<&str>,
+) -> Result<RepoFetchOutcome, String> {
+    let slug = normalize_repo_slug(repo)?;
     let url = format!("https://api.github.com/repos/{slug}");
     let etag = cached
         .filter(|c| c.repo.eq_ignore_ascii_case(&slug))
         .and_then(|c| c.etag.as_deref());
 
-    let (status, resp_etag, body) = call_github_json(&agent, &url, etag, token)?;
+    let (status, resp_etag, body) = call_github_json(agent, &url, etag, token)?;
     if status == 304
         && let Some(mut prev) = cached.cloned()
     {
@@ -310,7 +375,6 @@ fn build_repo_metadata(slug: &str, gh_repo: GhRepo, etag: Option<String>) -> Rep
         repo: slug.to_string(),
         stars: gh_repo.stargazers_count,
         forks: gh_repo.forks_count,
-        open_issues: gh_repo.open_issues_count,
         license,
         language: gh_repo.language.filter(|l| !l.trim().is_empty()),
         topics: gh_repo.topics,
@@ -462,6 +526,7 @@ fn build_release_info(
         .map(|a| ReleaseAsset {
             name: a.name,
             download_url: a.browser_download_url,
+            api_url: a.url,
             size: a.size,
             content_type: a.content_type,
             download_count: a.download_count,
@@ -511,14 +576,7 @@ pub fn probe_repo(
     let gh_repo: GhRepo = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse GitHub repository metadata: {e}"))?;
 
-    let id = gh_repo
-        .name
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string();
+    let id = super::model::make_safe_app_id(&gh_repo.name);
 
     let source = AppSource::GithubRelease {
         repo: gh_repo.full_name.clone(),
@@ -530,7 +588,7 @@ pub fn probe_repo(
         silent_args: None,
     };
 
-    let release = fetch_latest_release(&source, None, token)
+    let release = fetch_latest_release_with_agent(&agent, &source, None, token)
         .ok()
         .map(ReleaseFetchOutcome::into_info);
 
@@ -541,13 +599,8 @@ pub fn probe_repo(
         .or_else(|| Some(gh_repo.html_url.clone()));
 
     let app = CatalogApp {
-        id: if id.is_empty() {
-            "custom-app".into()
-        } else {
-            id
-        },
+        id,
         name: gh_repo.name.clone(),
-        accent_split: None,
         tagline: gh_repo
             .description
             .clone()
@@ -720,8 +773,8 @@ fn matches_architecture(lower: &str, arch: &str) -> bool {
         || lower.contains("amd64")
         || lower.contains("win64");
     let is_x86_only = (lower.contains("i686") || lower.contains("x86") || lower.contains("win32"))
-        && !lower.contains("x86_64")
-        && !lower.contains("x86-64");
+        && !is_x64_name
+        && !is_arm_name;
 
     match arch {
         "x86_64" => !is_arm_name && !is_x86_only,
@@ -774,13 +827,22 @@ pub fn select_checksum_asset(
     selected: &ReleaseAsset,
     source: &AppSource,
 ) -> Option<ReleaseAsset> {
-    let exact_name = format!("{}.sha256", selected.name).to_ascii_lowercase();
-    if let Some(exact) = assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase() == exact_name)
-    {
-        return Some(exact.clone());
+    let selected_lower = selected.name.to_ascii_lowercase();
+    for suffix in [".sha256", ".sha256sum", ".sha256.txt"] {
+        let exact_name = format!("{selected_lower}{suffix}");
+        if let Some(exact) = assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase() == exact_name)
+        {
+            return Some(exact.clone());
+        }
     }
+
+    let other_asset_prefixes: Vec<String> = assets
+        .iter()
+        .filter(|a| !a.name.eq_ignore_ascii_case(&selected.name))
+        .map(|a| format!("{}.", a.name.to_ascii_lowercase()))
+        .collect();
 
     let AppSource::GithubRelease {
         checksum_patterns, ..
@@ -797,10 +859,11 @@ pub fn select_checksum_asset(
     }
 
     for pat in patterns {
-        if let Some(found) = assets
-            .iter()
-            .find(|a| glob_match::glob_match(&pat, &a.name.to_ascii_lowercase()))
-        {
+        if let Some(found) = assets.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            !other_asset_prefixes.iter().any(|p| lower.starts_with(p))
+                && glob_match::glob_match(&pat, &lower)
+        }) {
             return Some(found.clone());
         }
     }
@@ -816,7 +879,7 @@ pub fn parse_expected_sha256(content: &str, asset_filename: &str) -> Option<Stri
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
 
-    // Multi-line or named entries: `<hash>  <filename>`, `<hash> *<filename>`, or `SHA256 (<file>) = <hash>`.
+    // Multi-line or named entries: `<hash>  <filename>`, `<hash> *<filename>`, BSD `SHA256 (<file>) = <hash>`, or `<file>: <hash>`.
     for line in &lines {
         if let Some((hash, name_part)) = parse_named_checksum_line(line) {
             let file_only = Path::new(name_part)
@@ -830,30 +893,48 @@ pub fn parse_expected_sha256(content: &str, asset_filename: &str) -> Option<Stri
         }
     }
 
-    // Bare single-hash `.sha256` file (e.g. `deadbeef...` or `deadbeef...  ClipOxide.exe`).
-    if lines.len() == 1
-        && let Some(tok) = lines[0].split_whitespace().next()
-        && is_sha256_hex(tok)
-    {
-        return Some(tok.to_ascii_lowercase());
+    // Bare single-hash `.sha256` file (only accept when the entire line is a standalone digest).
+    if lines.len() == 1 && is_sha256_hex(lines[0]) {
+        return Some(lines[0].to_ascii_lowercase());
     }
 
     None
 }
 
 fn parse_named_checksum_line(line: &str) -> Option<(String, &str)> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() >= 2 && is_sha256_hex(parts[0]) {
-        let name = parts[1].trim_start_matches('*');
-        return Some((parts[0].to_ascii_lowercase(), name));
+    // BSD format: `SHA256 (file name.zip) = <hash>` or `SHA-256 (file name.zip) = <hash>`.
+    if let Some((prefix, rest)) = line.split_once('(')
+        && matches!(
+            prefix.trim().to_ascii_uppercase().as_str(),
+            "SHA256" | "SHA-256"
+        )
+        && let Some((name, hash_part)) = rest.rsplit_once(')')
+        && let Some(hash) = hash_part.trim().strip_prefix('=').map(str::trim)
+        && is_sha256_hex(hash)
+    {
+        return Some((hash.to_ascii_lowercase(), name.trim()));
     }
-    if parts.len() >= 2 && is_sha256_hex(parts[parts.len() - 1]) {
-        let name = parts[0]
-            .trim_end_matches(':')
-            .trim_start_matches('(')
-            .trim_end_matches(')');
-        return Some((parts[parts.len() - 1].to_ascii_lowercase(), name));
+
+    // GNU / coreutils format: `<hash> <filename>` or `<hash> *<filename>` (preserves spaces).
+    if let Some((left, right)) = line.split_once(char::is_whitespace)
+        && is_sha256_hex(left)
+    {
+        let name = right.trim().trim_start_matches('*');
+        if !name.is_empty() {
+            return Some((left.to_ascii_lowercase(), name));
+        }
     }
+
+    // Generic trailing-hash format: `<filename>: <hash>` or `<filename> = <hash>`.
+    if let Some((left, right)) = line.rsplit_once(char::is_whitespace)
+        && is_sha256_hex(right)
+    {
+        let name = left.trim().trim_end_matches([':', '=']).trim();
+        if !name.is_empty() {
+            return Some((right.to_ascii_lowercase(), name));
+        }
+    }
+
     None
 }
 
@@ -907,13 +988,11 @@ pub fn candidate_repo_icon_urls(repo_slug: &str) -> Vec<String> {
 
 /// Probes common repository icon locations on raw CDN (0 GitHub API quota).
 pub fn discover_repo_icon_url(repo_slug: &str) -> Option<String> {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = build_icon_probe_agent();
+    discover_repo_icon_url_with_agent(&agent, repo_slug)
+}
 
+pub fn discover_repo_icon_url_with_agent(agent: &ureq::Agent, repo_slug: &str) -> Option<String> {
     for url in candidate_repo_icon_urls(repo_slug) {
         if let Ok(resp) = agent.head(&url).header("User-Agent", USER_AGENT).call()
             && resp.status().as_u16() == 200
@@ -927,8 +1006,59 @@ pub fn discover_repo_icon_url(repo_slug: &str) -> Option<String> {
 /// Downloads an app icon (`png`, `ico`, `webp`, `jpg`), normalizes it to <= 96x96 PNG, and caches it.
 pub fn fetch_and_cache_icon(icon_url: &str, dest_png: &Path) -> Result<PathBuf, String> {
     let agent = build_api_agent();
+    fetch_and_cache_icon_with_agent(&agent, icon_url, dest_png)
+}
+
+const MAX_ICON_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ICON_DIMENSION: u32 = 4096;
+const MAX_ICON_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) fn decode_and_resize_icon(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    decode_and_resize_icon_with_limits(bytes, MAX_ICON_DIMENSION, MAX_ICON_DECODE_BYTES)
+}
+
+fn decode_and_resize_icon_with_limits(
+    bytes: &[u8],
+    max_dim: u32,
+    max_alloc: u64,
+) -> Result<Vec<u8>, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed detecting icon format: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+
+    let img = reader
+        .decode()
+        .map_err(|e| format!("Failed decoding icon image: {e}"))?;
+    let resized = if img.width() > 96 || img.height() > 96 {
+        img.resize(96, 96, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+
+    let mut out_bytes = Vec::new();
+    resized
+        .write_to(
+            &mut std::io::Cursor::new(&mut out_bytes),
+            image::ImageFormat::Png,
+        )
+        .map_err(|e| format!("Failed encoding PNG icon: {e}"))?;
+    Ok(out_bytes)
+}
+
+pub fn fetch_and_cache_icon_with_agent(
+    agent: &ureq::Agent,
+    icon_url: &str,
+    dest_png: &Path,
+) -> Result<PathBuf, String> {
+    let url = icon_url.trim();
+    validate_https_url(url)?;
     let mut resp = agent
-        .get(icon_url)
+        .get(url)
         .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| format!("Icon fetch failed: {e}"))?;
@@ -939,26 +1069,16 @@ pub fn fetch_and_cache_icon(icon_url: &str, dest_png: &Path) -> Result<PathBuf, 
 
     let bytes = resp
         .body_mut()
+        .with_config()
+        .limit(MAX_ICON_DOWNLOAD_BYTES)
         .read_to_vec()
         .map_err(|e| format!("Failed reading icon bytes: {e}"))?;
 
-    let img = image::load_from_memory(&bytes)
-        .map_err(|e| format!("Failed decoding icon image: {e}"))?;
-    let resized = if img.width() > 96 || img.height() > 96 {
-        img.resize(96, 96, image::imageops::FilterType::Lanczos3)
-    } else {
-        img
-    };
+    let out_bytes = decode_and_resize_icon(&bytes)?;
 
     if let Some(parent) = dest_png.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating icon cache dir: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating icon cache dir: {e}"))?;
     }
-
-    let mut out_bytes = Vec::new();
-    resized
-        .write_to(&mut std::io::Cursor::new(&mut out_bytes), image::ImageFormat::Png)
-        .map_err(|e| format!("Failed encoding PNG icon: {e}"))?;
 
     super::storage::write_bytes_atomic(dest_png, &out_bytes)?;
     Ok(dest_png.to_path_buf())
@@ -971,6 +1091,7 @@ pub fn parse_markdown_blocks(raw: &str) -> Vec<MdBlock> {
     let mut blocks = Vec::new();
     let mut para_buf: Vec<String> = Vec::new();
     let mut in_code = false;
+    let mut in_comment = false;
     let mut code_buf: Vec<String> = Vec::new();
 
     let flush_para = |buf: &mut Vec<String>, out: &mut Vec<MdBlock>| {
@@ -991,7 +1112,7 @@ pub fn parse_markdown_blocks(raw: &str) -> Vec<MdBlock> {
         }
         let trimmed = raw_line.trim();
 
-        if trimmed.starts_with("```") {
+        if !in_comment && trimmed.starts_with("```") {
             flush_para(&mut para_buf, &mut blocks);
             if in_code {
                 let code = code_buf.join("\n").trim().to_string();
@@ -1011,15 +1132,16 @@ pub fn parse_markdown_blocks(raw: &str) -> Vec<MdBlock> {
             continue;
         }
 
+        let uncommented = strip_html_comments_line(raw_line, &mut in_comment);
+        let trimmed = uncommented.trim();
+
         if trimmed.is_empty() {
             flush_para(&mut para_buf, &mut blocks);
             continue;
         }
 
-        // Skip horizontal rules, comment blocks, HTML tags, and pure badge/image rows.
-        if trimmed.starts_with("<!--")
-            || trimmed.starts_with('<') && trimmed.ends_with('>')
-            || trimmed == "---"
+        // Skip horizontal rules and pure badge/image rows.
+        if trimmed == "---"
             || trimmed == "***"
             || trimmed == "___"
             || is_image_or_badge_line(trimmed)
@@ -1105,17 +1227,155 @@ fn is_image_or_badge_line(line: &str) -> bool {
     t.starts_with("![") || t.starts_with("[![")
 }
 
-fn strip_html_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+fn strip_html_comments_line(line: &str, in_comment: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        if *in_comment {
+            if let Some(end) = rest.find("-->") {
+                *in_comment = false;
+                rest = &rest[end + 3..];
+            } else {
+                return out;
+            }
+        } else if let Some(start) = rest.find("<!--") {
+            out.push_str(&rest[..start]);
+            *in_comment = true;
+            rest = &rest[start + 4..];
+        } else {
+            out.push_str(rest);
+            break;
         }
     }
+    out
+}
+
+fn is_known_html_tag(interior: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "a",
+        "abbr",
+        "b",
+        "blockquote",
+        "br",
+        "caption",
+        "center",
+        "code",
+        "col",
+        "colgroup",
+        "dd",
+        "del",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "figcaption",
+        "figure",
+        "font",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "hr",
+        "html",
+        "i",
+        "img",
+        "ins",
+        "kbd",
+        "li",
+        "main",
+        "mark",
+        "nav",
+        "ol",
+        "p",
+        "picture",
+        "pre",
+        "q",
+        "s",
+        "samp",
+        "section",
+        "small",
+        "source",
+        "span",
+        "strike",
+        "strong",
+        "sub",
+        "summary",
+        "sup",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "tt",
+        "u",
+        "ul",
+        "video",
+        "wbr",
+        "style",
+        "script",
+        "svg",
+    ];
+    // HTML tag names must appear immediately after `<` or `</` (rejecting `< b` comparisons).
+    let (is_closing, after_slash) = match interior.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, interior),
+    };
+    if after_slash.contains('<') {
+        return false;
+    }
+    let after_slash = after_slash.strip_suffix('/').unwrap_or(after_slash);
+    let name_len = after_slash
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if name_len == 0 {
+        return false;
+    }
+    let name = &after_slash[..name_len];
+    if !name.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let remainder = &after_slash[name_len..];
+    if !remainder.is_empty() && !remainder.starts_with(char::is_whitespace) {
+        return false;
+    }
+    // Preserve single uppercase generic type placeholders such as `<A>`, `<B>`, `<P>`, `<S>`.
+    if !is_closing
+        && name_len == 1
+        && remainder.trim().is_empty()
+        && name.as_bytes()[0].is_ascii_uppercase()
+        && !interior.trim_end().ends_with('/')
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    TAGS.contains(&lower.as_str())
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while let Some(rel_lt) = input[pos..].find('<') {
+        let lt = pos + rel_lt;
+        out.push_str(&input[pos..lt]);
+        if let Some(rel_gt) = input[lt + 1..].find('>') {
+            let gt = lt + 1 + rel_gt;
+            let interior = &input[lt + 1..gt];
+            if is_known_html_tag(interior) {
+                pos = gt + 1;
+                continue;
+            }
+        }
+        out.push('<');
+        pos = lt + 1;
+    }
+    out.push_str(&input[pos..]);
     out
 }
 
@@ -1130,7 +1390,7 @@ fn strip_inline_markdown(input: &str) -> String {
         if chars[i] == '!'
             && i + 1 < chars.len()
             && chars[i + 1] == '['
-            && let Some(end_link) = find_closing_paren_after_bracket(&chars, i + 1)
+            && let Some((_, end_link)) = parse_markdown_link(&chars, i + 1)
         {
             i = end_link + 1;
             continue;
@@ -1149,23 +1409,6 @@ fn strip_inline_markdown(input: &str) -> String {
     }
 
     res.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn find_closing_paren_after_bracket(chars: &[char], open_bracket: usize) -> Option<usize> {
-    let mut j = open_bracket + 1;
-    while j < chars.len() && chars[j] != ']' {
-        j += 1;
-    }
-    if j + 1 < chars.len() && chars[j] == ']' && chars[j + 1] == '(' {
-        let mut k = j + 2;
-        while k < chars.len() && chars[k] != ')' {
-            k += 1;
-        }
-        if k < chars.len() {
-            return Some(k);
-        }
-    }
-    None
 }
 
 fn parse_markdown_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
@@ -1194,6 +1437,7 @@ mod tests {
         ReleaseAsset {
             name: name.into(),
             download_url: format!("https://example.com/{name}"),
+            api_url: None,
             size: 1024,
             content_type: None,
             download_count: 10,
@@ -1351,5 +1595,216 @@ cargo test
 
         let unique: std::collections::HashSet<&String> = urls.iter().collect();
         assert_eq!(unique.len(), urls.len());
+    }
+
+    #[test]
+    fn restricts_github_token_to_exact_https_hosts() {
+        assert!(is_github_token_host(
+            "https://api.github.com/repos/a/b",
+            false
+        ));
+        assert!(is_github_token_host(
+            "HTTPS://API.GITHUB.COM/repos/a/b",
+            false
+        ));
+        assert!(is_github_token_host(
+            "https://api.github.com:443/repos/a/b",
+            true
+        ));
+        assert!(!is_github_token_host(
+            "https://raw.githubusercontent.com/a/b/main/c.json",
+            false
+        ));
+        assert!(is_github_token_host(
+            "https://raw.githubusercontent.com/a/b/main/c.json",
+            true
+        ));
+
+        for bad in [
+            "http://api.github.com/repos/a/b",
+            "http://raw.githubusercontent.com/a/b/main/c.json",
+            "https://evil.com/api.github.com",
+            "https://api.github.com.evil.com/x",
+            "https://api.github.com@evil.com/x",
+            r"https://api.github.com\@evil.com/x",
+            "https://api.github.com./repos/a/b",
+            "https://evil.com/?api.github.com",
+            "https://api.github.com:8443/x",
+            "https://example.com/catalog.json",
+        ] {
+            assert!(
+                !is_github_token_host(bad, true),
+                "must reject token host: {bad}"
+            );
+        }
+
+        assert!(
+            fetch_and_cache_icon("http://127.0.0.1:8080/icon.png", Path::new("unused.png"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn checksum_selection_and_parser_handle_bsd_spaces_and_wrong_assets() {
+        let x64 = asset("App-x64.zip");
+        let arm64 = asset("App-arm64.zip");
+        let arm64_cs = asset("App-arm64.zip.sha256");
+        let sums = asset("SHA256SUMS.txt");
+        let src = AppSource::GithubRelease {
+            repo: "me/app".into(),
+            asset_patterns: vec![],
+            exclude_patterns: vec![],
+            checksum_patterns: vec![],
+            executable: None,
+            install_kind: InstallKind::Auto,
+            silent_args: None,
+        };
+
+        let picked = select_checksum_asset(
+            &[x64.clone(), arm64.clone(), arm64_cs.clone(), sums.clone()],
+            &x64,
+            &src,
+        );
+        assert_eq!(
+            picked.as_ref().map(|a| a.name.as_str()),
+            Some("SHA256SUMS.txt")
+        );
+
+        // Exact `.sha256sum` companion beats generic manifest.
+        let exact_sum = asset("App-x64.zip.sha256sum");
+        let picked_exact =
+            select_checksum_asset(&[x64.clone(), arm64_cs, sums, exact_sum], &x64, &src);
+        assert_eq!(
+            picked_exact.as_ref().map(|a| a.name.as_str()),
+            Some("App-x64.zip.sha256sum")
+        );
+
+        let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let h2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        // BSD format with and without spaces in filenames.
+        assert_eq!(
+            parse_expected_sha256(&format!("SHA256 (My App x64.zip) = {h1}"), "My App x64.zip"),
+            Some(h1.to_string())
+        );
+        assert_eq!(
+            parse_expected_sha256(&format!("SHA-256 (App-x64.zip) = {h2}"), "App-x64.zip"),
+            Some(h2.to_string())
+        );
+        // GNU format with spaces in filename.
+        assert_eq!(
+            parse_expected_sha256(&format!("{h1} *My App x64.zip"), "My App x64.zip"),
+            Some(h1.to_string())
+        );
+        // Single-line named file for a different asset must be rejected.
+        assert_eq!(
+            parse_expected_sha256(&format!("{h1}  App-arm64.zip"), "App-x64.zip"),
+            None
+        );
+        assert_eq!(
+            parse_expected_sha256(&format!("SHA256 (App-arm64.zip) = {h1}"), "App-x64.zip"),
+            None
+        );
+        // Bare single-line digest still works.
+        assert_eq!(
+            parse_expected_sha256(h1, "App-x64.zip"),
+            Some(h1.to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_asset_download_and_legacy_json_and_win32_x64_matching() {
+        let mut a = asset("app.exe");
+        a.api_url = Some("https://api.github.com/repos/me/app/releases/assets/42".into());
+        assert_eq!(
+            resolve_asset_download(&a, Some("ghp_tok")),
+            (
+                "https://api.github.com/repos/me/app/releases/assets/42",
+                true
+            )
+        );
+        assert_eq!(
+            resolve_asset_download(&a, None),
+            ("https://example.com/app.exe", false)
+        );
+        a.api_url = Some("https://evil.example/assets/42".into());
+        assert_eq!(
+            resolve_asset_download(&a, Some("ghp_tok")),
+            ("https://example.com/app.exe", false)
+        );
+
+        let legacy: ReleaseAsset = serde_json::from_str(
+            r#"{"name":"app.exe","download_url":"https://example.com/app.exe","size":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.api_url, None);
+
+        assert!(matches_architecture("app-win32-x64.zip", "x86_64"));
+        assert!(matches_architecture("app-win32-arm64.zip", "aarch64"));
+        assert!(!matches_architecture("app-win32-ia32.zip", "x86_64"));
+        assert!(!matches_architecture("app-win32.zip", "x86_64"));
+        assert!(!matches_architecture("app-x86.zip", "x86_64"));
+    }
+
+    #[test]
+    fn markdown_parser_preserves_bare_lt_placeholders_generics_and_strips_html_comments() {
+        let md = r#"
+Hello <!-- inline hidden --> world <!-- second --> ok
+
+<!--
+multi-line comment
+still hidden
+-->
+
+if a < b then keep going
+Check if a < b && c > d works.
+Usage: shelf.exe --data-dir <path> --wait-pid <pid>
+Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
+
+<p align="center">Centered intro with <a href="https://example.com">link</a><br/>done</p>
+<div align="center">
+  <img src="https://example.com/banner.png"/>
+</div>
+
+```html
+<!-- keep comment inside code fence -->
+```
+"#;
+        let blocks = parse_markdown_blocks(md);
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::Paragraph(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts[0], "Hello world ok");
+        assert!(texts[1].contains("if a < b then keep going"));
+        assert!(texts[1].contains("if a < b && c > d works."));
+        assert!(texts[1].contains("shelf.exe --data-dir <path> --wait-pid <pid>"));
+        assert!(texts[1].contains("Vec<String>, Result<T, E>, Option<S>, Pair<A, B>"));
+        assert_eq!(texts[2], "Centered intro with linkdone");
+        assert!(
+            blocks
+                .iter()
+                .all(|b| !matches!(b, MdBlock::Paragraph(p) if p.contains("hidden") || p.contains("multi-line")))
+        );
+        assert!(blocks.iter().any(
+            |b| matches!(b, MdBlock::CodeBlock(c) if c == "<!-- keep comment inside code fence -->")
+        ));
+    }
+
+    #[test]
+    fn decode_and_resize_icon_resizes_valid_png_and_rejects_oversized_dimensions() {
+        let img = image::RgbaImage::new(128, 128);
+        let mut raw = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut raw), image::ImageFormat::Png)
+            .unwrap();
+
+        let resized_bytes = decode_and_resize_icon(&raw).unwrap();
+        let decoded = image::load_from_memory(&resized_bytes).unwrap();
+        assert!(decoded.width() <= 96 && decoded.height() <= 96);
+
+        assert!(decode_and_resize_icon_with_limits(&raw, 64, MAX_ICON_DECODE_BYTES).is_err());
     }
 }

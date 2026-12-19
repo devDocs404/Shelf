@@ -20,11 +20,14 @@ use windows_sys::Win32::{
             HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
             RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
         },
-        Threading::CreateMutexW,
+        Threading::{CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
-    UI::WindowsAndMessaging::{
-        FindWindowW, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindow,
-        ShowWindowAsync,
+    UI::{
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::{
+            FindWindowW, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow,
+            ShowWindow, ShowWindowAsync,
+        },
     },
 };
 
@@ -61,9 +64,16 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 /// Acquires `Local\ShelfLauncher_SingleInstance`. Returns `Ok(None)` if another instance
 /// is already running (after attempting to focus its window).
 pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>, String> {
-    let name = to_wide_nul("Local\\ShelfLauncher_SingleInstance");
-    // SAFETY: `name` is a valid NUL-terminated UTF-16 string.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    acquire_named_single_instance("Local\\ShelfLauncher_SingleInstance", true)
+}
+
+pub(crate) fn acquire_named_single_instance(
+    name: &str,
+    focus_existing: bool,
+) -> Result<Option<SingleInstanceGuard>, String> {
+    let wide = to_wide_nul(name);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
     if handle.is_null() {
         return Err("Failed to create single-instance mutex".into());
     }
@@ -73,11 +83,30 @@ pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>, String> 
         unsafe {
             CloseHandle(handle);
         }
-        focus_existing_shelf_window();
+        if focus_existing {
+            focus_existing_shelf_window();
+        }
         return Ok(None);
     }
 
     Ok(Some(SingleInstanceGuard(handle)))
+}
+
+/// Waits up to `timeout` for another process to exit so mutex/file locks are released before startup.
+pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    // SAFETY: Opening a PID with `PROCESS_SYNCHRONIZE` returns a waitable handle or null if gone.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return;
+    }
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    unsafe {
+        WaitForSingleObject(handle, ms);
+        CloseHandle(handle);
+    }
 }
 
 fn focus_existing_shelf_window() {
@@ -205,6 +234,9 @@ const DPAPI_ENTROPY: &[u8] = b"ShelfLauncher-DPAPI-v1";
 
 /// Encrypts sensitive UTF-8 text (e.g. an optional GitHub token) scoped to the current Windows user via DPAPI.
 pub fn protect_secret(plaintext: &str) -> Result<Vec<u8>, String> {
+    if plaintext.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut input_bytes = plaintext.as_bytes().to_vec();
     let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
 
@@ -324,16 +356,6 @@ pub fn snapshot_uninstall_registry() -> BTreeMap<String, UninstallEntry> {
         collect_uninstall_subkey(root, subkey, scope, &mut map);
     }
     map
-}
-
-pub fn diff_uninstall_registry(
-    before: &BTreeMap<String, UninstallEntry>,
-    after: &BTreeMap<String, UninstallEntry>,
-) -> Option<UninstallEntry> {
-    after
-        .iter()
-        .find(|(k, _)| !before.contains_key(*k))
-        .map(|(_, v)| v.clone())
 }
 
 fn collect_uninstall_subkey(
@@ -489,11 +511,23 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Failed to open URL {url}: {e}"))?;
+    let validated = super::validate_http_url(url)?;
+    let verb = to_wide_nul("open");
+    let target = to_wide_nul(validated);
+    // SAFETY: `verb` and `target` are valid NUL-terminated UTF-16 strings; ShellExecuteW invokes the URL handler directly without cmd.exe.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) <= 32 {
+        return Err(format!("Failed to open URL {validated}"));
+    }
     Ok(())
 }
 
@@ -503,7 +537,7 @@ pub fn run_silent_command(cmd_line: &str) -> Result<(), String> {
         return Err("Empty uninstall command".into());
     }
 
-    let (exe, args) = split_command_line(trimmed);
+    let (exe, args) = super::split_command_line(trimmed);
     let status = Command::new(&exe)
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -519,19 +553,80 @@ pub fn run_silent_command(cmd_line: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn split_command_line(cmd: &str) -> (String, Vec<String>) {
-    let trimmed = cmd.trim();
-    if let Some(rest) = trimmed.strip_prefix('"')
-        && let Some(end_quote) = rest.find('"')
-    {
-        let exe = rest[..end_quote].to_string();
-        let tail = rest[end_quote + 1..].trim();
-        let args = tail.split_whitespace().map(str::to_string).collect();
-        return (exe, args);
+#[cfg(test)]
+mod tests {
+    use super::{acquire_named_single_instance, open_url, wait_for_process_exit};
+    use std::{os::windows::process::CommandExt, process::Command, time::Duration};
+
+    #[test]
+    fn open_url_rejects_non_http_and_shell_injection_inputs() {
+        for bad in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "calc.exe",
+            "https://x.com/a & calc.exe",
+            r"\\server\share\a.exe",
+        ] {
+            assert!(open_url(bad).is_err(), "should reject: {bad:?}");
+        }
     }
 
-    let mut parts = trimmed.split_whitespace();
-    let exe = parts.next().unwrap_or_default().to_string();
-    let args = parts.map(str::to_string).collect();
-    (exe, args)
+    #[test]
+    fn wait_for_process_exit_handles_self_zero_and_exited_child() {
+        wait_for_process_exit(0, Duration::from_secs(1));
+        wait_for_process_exit(std::process::id(), Duration::from_secs(1));
+
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .creation_flags(super::CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        wait_for_process_exit(pid, Duration::from_secs(5));
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn named_single_instance_mutex_releases_on_drop() {
+        let name = format!("Local\\ShelfTest_Mutex_{}", std::process::id());
+        let first = acquire_named_single_instance(&name, false).unwrap();
+        assert!(first.is_some());
+        let second = acquire_named_single_instance(&name, false).unwrap();
+        assert!(second.is_none());
+        drop(first);
+        let third = acquire_named_single_instance(&name, false).unwrap();
+        assert!(third.is_some());
+    }
+
+    #[test]
+    fn dpapi_protect_and_unprotect_round_trip_and_errors() {
+        let secret = "ghp_unit_test_secret_12345";
+        let encrypted = super::protect_secret(secret).unwrap();
+        assert_ne!(encrypted, secret.as_bytes());
+        assert_eq!(super::unprotect_secret(&encrypted).unwrap(), secret);
+
+        assert_eq!(super::unprotect_secret(&[]).unwrap(), "");
+        let empty_enc = super::protect_secret("").unwrap();
+        assert_eq!(super::unprotect_secret(&empty_enc).unwrap(), "");
+        assert!(super::unprotect_secret(b"not-valid-dpapi-blob").is_err());
+    }
+
+    #[test]
+    fn create_and_remove_shortcut_round_trip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("dummy.exe");
+        std::fs::write(&target, b"mz").unwrap();
+        let lnk = tmp.path().join("links").join("Dummy.lnk");
+
+        super::create_shortcut(&target, &lnk, "Test shortcut").unwrap();
+        assert!(lnk.exists());
+        super::remove_shortcut(&lnk);
+        assert!(!lnk.exists());
+    }
+
+    #[test]
+    fn run_silent_command_handles_empty_success_and_nonzero_exit() {
+        assert!(super::run_silent_command("   ").is_err());
+        assert!(super::run_silent_command("cmd /C exit 0").is_ok());
+        assert!(super::run_silent_command("cmd /C exit 1").is_err());
+    }
 }

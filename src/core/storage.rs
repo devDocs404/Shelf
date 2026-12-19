@@ -1,6 +1,6 @@
 use super::model::{
-    Catalog, CatalogApp, ReadmeCacheEntry, ReleaseCache, RepoCache, ShelfConfig,
-    ShelfExportBundle, ShelfState, unix_now,
+    Catalog, CatalogApp, ReadmeCacheEntry, ReleaseCache, RepoCache, ShelfConfig, ShelfExportBundle,
+    ShelfState, unix_now, validate_catalog, validate_catalog_app,
 };
 use crate::platform;
 use serde::{Serialize, de::DeserializeOwned};
@@ -11,7 +11,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+pub(crate) const MAX_WALK_DEPTH: usize = 32;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 /// Resolved directory layout for Shelf persistence and managed apps.
 #[derive(Debug, Clone)]
@@ -44,7 +50,7 @@ impl StoragePaths {
         let cache_dir = root.join("cache");
         let icons_dir = cache_dir.join("icons");
         let readme_cache_dir = cache_dir.join("readme");
-        let staging_dir = root.join("staging");
+        let staging_dir = apps_dir.join(".staging");
 
         Self {
             config_file: root.join("config.json"),
@@ -83,6 +89,7 @@ impl StoragePaths {
         copy.apps_dir = apps_dir
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root.join("apps"));
+        copy.staging_dir = copy.apps_dir.join(".staging");
         copy
     }
 }
@@ -111,12 +118,17 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or("shelf.tmp");
     let temp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
 
-    {
+    let write_res = (|| {
         let mut file = fs::File::create(&temp_path)
             .map_err(|e| format!("Failed to create temp file {}: {e}", temp_path.display()))?;
         file.write_all(bytes)
             .map_err(|e| format!("Failed to write temp file {}: {e}", temp_path.display()))?;
         let _ = file.sync_all();
+        Ok::<(), String>(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
     }
 
     replace_file(&temp_path, path)
@@ -181,6 +193,96 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| format!("Failed to serialize {}: {e}", path.display()))?;
     write_bytes_atomic(path, &bytes)
+}
+
+pub const CONFIG_WRITE_BLOCKED_MSG: &str =
+    "Refusing to overwrite unreadable config.json; fix or remove it and restart Shelf.";
+pub const STATE_WRITE_BLOCKED_MSG: &str =
+    "Refusing to overwrite unreadable state.json; fix or remove it and restart Shelf.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadOutcome<T> {
+    pub value: T,
+    pub load_error: Option<String>,
+    pub backup_path: Option<PathBuf>,
+}
+
+/// Copies an unreadable config/state file to a sibling `.corrupt.<ts>` backup without modifying it.
+pub fn backup_unreadable_file(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    let ts = unix_now();
+    let mut backup = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+    if backup.exists() {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        backup = path.with_file_name(format!("{file_name}.corrupt.{ts}.{seq}"));
+    }
+    fs::copy(path, &backup).ok()?;
+    Some(backup)
+}
+
+pub fn load_config_safely(paths: &StoragePaths) -> LoadOutcome<ShelfConfig> {
+    match load_config_and_token(paths) {
+        Ok(value) => LoadOutcome {
+            value,
+            load_error: None,
+            backup_path: None,
+        },
+        Err(err) => {
+            let backup_path = backup_unreadable_file(&paths.config_file);
+            let value = ShelfConfig {
+                github_token: load_github_token(paths),
+                ..Default::default()
+            };
+            LoadOutcome {
+                value,
+                load_error: Some(err),
+                backup_path,
+            }
+        }
+    }
+}
+
+pub fn load_state_safely(paths: &StoragePaths) -> LoadOutcome<ShelfState> {
+    match load_state(paths) {
+        Ok(value) => LoadOutcome {
+            value,
+            load_error: None,
+            backup_path: None,
+        },
+        Err(err) => {
+            let backup_path = backup_unreadable_file(&paths.state_file);
+            LoadOutcome {
+                value: ShelfState::default(),
+                load_error: Some(err),
+                backup_path,
+            }
+        }
+    }
+}
+
+pub fn save_config_guarded(
+    paths: &StoragePaths,
+    config: &ShelfConfig,
+    load_failed: bool,
+) -> Result<(), String> {
+    if load_failed {
+        return Err(CONFIG_WRITE_BLOCKED_MSG.into());
+    }
+    save_config(paths, config)
+}
+
+pub fn save_state_guarded(
+    paths: &StoragePaths,
+    state: &ShelfState,
+    load_failed: bool,
+) -> Result<(), String> {
+    if load_failed {
+        return Err(STATE_WRITE_BLOCKED_MSG.into());
+    }
+    save_state(paths, state)
 }
 
 pub fn load_config(paths: &StoragePaths) -> Result<ShelfConfig, String> {
@@ -322,6 +424,7 @@ pub fn import_my_apps(path: &Path) -> Result<Vec<CatalogApp>, String> {
             .map_err(|e| format!("Invalid My Apps JSON in {}: {e}", path.display()))?
     };
     for app in &mut apps {
+        validate_catalog_app(app)?;
         app.user_added = true;
     }
     Ok(apps)
@@ -331,23 +434,55 @@ pub fn load_cached_remote_catalog(paths: &StoragePaths) -> Option<Catalog> {
     read_json_optional(&paths.cached_catalog_file)
         .ok()
         .flatten()
+        .filter(|cat| validate_catalog(cat).is_ok())
 }
 
 pub fn save_cached_remote_catalog(paths: &StoragePaths, catalog: &Catalog) -> Result<(), String> {
     write_json_atomic(&paths.cached_catalog_file, catalog)
 }
 
-/// Removes leftover `staging/*` and `apps/*.old` directories from interrupted runs.
-pub fn cleanup_orphaned_staging(paths: &StoragePaths) {
-    if let Ok(entries) = fs::read_dir(&paths.staging_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = fs::remove_dir_all(&p);
-            } else {
+/// Returns true if `path` is a symlink or (on Windows) a reparse point such as a junction.
+pub(crate) fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn clear_dir_entries(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if is_symlink_or_reparse(&p) {
+            if fs::remove_dir(&p).is_err() {
                 let _ = fs::remove_file(&p);
             }
+        } else if p.is_dir() {
+            let _ = fs::remove_dir_all(&p);
+        } else {
+            let _ = fs::remove_file(&p);
         }
+    }
+}
+
+/// Removes leftover staging entries (including legacy `root/staging`) and `apps/*.old` backups.
+pub fn cleanup_orphaned_staging(paths: &StoragePaths) {
+    clear_dir_entries(&paths.staging_dir);
+    let legacy_staging = paths.root.join("staging");
+    if legacy_staging != paths.staging_dir && legacy_staging.exists() {
+        clear_dir_entries(&legacy_staging);
     }
 
     if let Ok(entries) = fs::read_dir(&paths.apps_dir) {
@@ -358,7 +493,11 @@ pub fn cleanup_orphaned_staging(paths: &StoragePaths) {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(".old"));
             if is_old {
-                if p.is_dir() {
+                if is_symlink_or_reparse(&p) {
+                    if fs::remove_dir(&p).is_err() {
+                        let _ = fs::remove_file(&p);
+                    }
+                } else if p.is_dir() {
                     let _ = fs::remove_dir_all(&p);
                 } else {
                     let _ = fs::remove_file(&p);
@@ -368,10 +507,23 @@ pub fn cleanup_orphaned_staging(paths: &StoragePaths) {
     }
 }
 
-/// Recursively calculates directory size in bytes (best-effort).
+/// Recursively calculates directory size in bytes (best-effort, skipping symlinks/junctions).
 pub fn dir_size_bytes(path: &Path) -> u64 {
-    if path.is_file() {
-        return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    dir_size_bytes_bounded(path, 0)
+}
+
+fn dir_size_bytes_bounded(path: &Path, depth: usize) -> u64 {
+    if depth > MAX_WALK_DEPTH || is_symlink_or_reparse(path) {
+        return 0;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
     }
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
@@ -379,11 +531,14 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     for entry in entries.flatten() {
         let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                total = total.saturating_add(dir_size_bytes(&p));
-            } else {
-                total = total.saturating_add(meta.len());
+        if is_symlink_or_reparse(&p) {
+            continue;
+        }
+        if let Ok(entry_meta) = fs::symlink_metadata(&p) {
+            if entry_meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes_bounded(&p, depth + 1));
+            } else if entry_meta.is_file() {
+                total = total.saturating_add(entry_meta.len());
             }
         }
     }
@@ -473,7 +628,6 @@ mod tests {
         let apps = vec![CatalogApp {
             id: "mytool".into(),
             name: "MyTool".into(),
-            accent_split: None,
             tagline: "Custom utility".into(),
             author: "someone".into(),
             category: "Utilities".into(),
@@ -501,5 +655,168 @@ mod tests {
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].id, "mytool");
         assert!(imported[0].user_added);
+    }
+
+    #[test]
+    fn import_and_cached_catalog_reject_path_traversal() {
+        use crate::core::model::{AppSource, InstallKind};
+
+        let tmp = TempDir::new().unwrap();
+        let paths = StoragePaths::resolve(Some(tmp.path()), None);
+        paths.ensure_dirs().unwrap();
+
+        let make_app = |id: &str, exe: Option<&str>| CatalogApp {
+            id: id.into(),
+            name: "Bad".into(),
+            tagline: "bad".into(),
+            author: "me".into(),
+            category: "Utilities".into(),
+            accent: "#58A6FF".into(),
+            icon_url: None,
+            homepage: None,
+            source: AppSource::GithubRelease {
+                repo: "me/bad".into(),
+                asset_patterns: vec![],
+                exclude_patterns: vec![],
+                checksum_patterns: vec![],
+                executable: exe.map(str::to_string),
+                install_kind: InstallKind::Auto,
+                silent_args: None,
+            },
+            user_added: true,
+        };
+
+        for bad in [
+            make_app("../escape", None),
+            make_app(r"C:\escape", None),
+            make_app("safe", Some("../evil.exe")),
+        ] {
+            let p = tmp.path().join("bad-import.json");
+            write_json_atomic(&p, &vec![bad]).unwrap();
+            assert!(import_my_apps(&p).is_err());
+        }
+
+        let bundle_path = tmp.path().join("bad-bundle.json");
+        let bundle = ShelfExportBundle {
+            version: 1,
+            exported_at_unix: 0,
+            apps: vec![make_app("../escape", None)],
+        };
+        write_json_atomic(&bundle_path, &bundle).unwrap();
+        assert!(import_my_apps(&bundle_path).is_err());
+
+        let poisoned = Catalog {
+            version: 1,
+            name: "Poisoned".into(),
+            apps: vec![make_app("../escape", None)],
+        };
+        save_cached_remote_catalog(&paths, &poisoned).unwrap();
+        assert!(load_cached_remote_catalog(&paths).is_none());
+    }
+
+    #[test]
+    fn corrupt_config_and_state_are_backed_up_and_not_overwritten() {
+        let tmp = TempDir::new().unwrap();
+        let paths = StoragePaths::resolve(Some(tmp.path()), None);
+        paths.ensure_dirs().unwrap();
+
+        // Fresh directory loads cleanly without errors or backups.
+        let fresh_cfg = load_config_safely(&paths);
+        assert!(fresh_cfg.load_error.is_none());
+        assert!(fresh_cfg.backup_path.is_none());
+        assert!(save_config_guarded(&paths, &fresh_cfg.value, false).is_ok());
+
+        let fresh_state = load_state_safely(&paths);
+        assert!(fresh_state.load_error.is_none());
+        assert!(fresh_state.backup_path.is_none());
+        assert!(save_state_guarded(&paths, &fresh_state.value, false).is_ok());
+
+        // Corrupt config preserves DPAPI token in memory, creates backup, and refuses overwrite.
+        save_github_token(&paths, Some("ghp_keep_me")).unwrap();
+        let bad_cfg = b"{ not valid json";
+        fs::write(&paths.config_file, bad_cfg).unwrap();
+        let cfg_outcome = load_config_safely(&paths);
+        assert!(cfg_outcome.load_error.is_some());
+        assert_eq!(
+            cfg_outcome.value.github_token.as_deref(),
+            Some("ghp_keep_me")
+        );
+        let cfg_backup = cfg_outcome.backup_path.expect("config backup created");
+        assert_eq!(fs::read(&cfg_backup).unwrap(), bad_cfg);
+        assert!(save_config_guarded(&paths, &cfg_outcome.value, true).is_err());
+        assert_eq!(fs::read(&paths.config_file).unwrap(), bad_cfg);
+
+        // Corrupt state creates backup and refuses overwrite.
+        let bad_state = b"{ broken state";
+        fs::write(&paths.state_file, bad_state).unwrap();
+        let state_outcome = load_state_safely(&paths);
+        assert!(state_outcome.load_error.is_some());
+        let state_backup = state_outcome.backup_path.expect("state backup created");
+        assert_eq!(fs::read(&state_backup).unwrap(), bad_state);
+        assert!(save_state_guarded(&paths, &state_outcome.value, true).is_err());
+        assert_eq!(fs::read(&paths.state_file).unwrap(), bad_state);
+    }
+
+    #[test]
+    fn staging_dir_tracks_apps_dir_and_cleans_legacy_staging() {
+        let root_tmp = TempDir::new().unwrap();
+        let apps_tmp = TempDir::new().unwrap();
+
+        let resolved = StoragePaths::resolve(Some(root_tmp.path()), Some(apps_tmp.path()));
+        assert_eq!(resolved.staging_dir, apps_tmp.path().join(".staging"));
+
+        let base = StoragePaths::resolve(Some(root_tmp.path()), None);
+        assert_eq!(base.staging_dir, base.apps_dir.join(".staging"));
+        let overridden = base.with_apps_dir(Some(apps_tmp.path()));
+        assert_eq!(overridden.staging_dir, apps_tmp.path().join(".staging"));
+        overridden.ensure_dirs().unwrap();
+
+        let new_leftover = overridden.staging_dir.join("new-temp");
+        fs::write(&new_leftover, b"tmp").unwrap();
+        let legacy_dir = overridden.root.join("staging");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_leftover = legacy_dir.join("old-temp");
+        fs::write(&legacy_leftover, b"old").unwrap();
+
+        cleanup_orphaned_staging(&overridden);
+        assert!(!new_leftover.exists());
+        assert!(!legacy_leftover.exists());
+    }
+
+    #[test]
+    fn dir_size_bytes_bounds_depth_and_skips_junction_cycles() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("scan");
+        let nested = root.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("data.bin"), vec![1u8; 32]).unwrap();
+
+        // Depth cap check: file placed deeper than MAX_WALK_DEPTH is ignored.
+        let mut deep = root.join("deep");
+        for i in 0..=(MAX_WALK_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("ignored.bin"), vec![2u8; 1024]).unwrap();
+
+        #[cfg(windows)]
+        let junction = nested.join("loop");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+            assert!(is_symlink_or_reparse(&junction));
+        }
+
+        let size = dir_size_bytes(&root);
+        assert_eq!(size, 32);
+
+        #[cfg(windows)]
+        fs::remove_dir(&junction).unwrap();
     }
 }

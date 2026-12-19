@@ -4,7 +4,7 @@ use super::{
         ACCENT_STEEL, BG_CARD, BG_CARD_HOVER, BG_DEEPEST, BG_RAISED, BG_RAISED_ACTIVE,
         BG_RAISED_HOVER, FONT_MONO, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER,
         PRIMARY_BTN_TEXT, SEMANTIC_NEGATIVE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, c_alpha,
-        floating_shadow, hairline_default, hairline_hover, hairline_subtle, svg_icon,
+        floating_shadow, hairline_default, hairline_hover, svg_icon,
         top_highlight_shadow, with_alpha,
     },
 };
@@ -45,7 +45,7 @@ pub fn render_grid_card(
         .border_color(if menu_open {
             hairline_hover()
         } else {
-            hairline_subtle()
+            hairline_default()
         })
         .shadow(top_highlight_shadow())
         .hover(|s| s.bg(c(BG_CARD_HOVER)).border_color(hairline_hover()))
@@ -131,11 +131,7 @@ pub fn render_grid_card(
                             c_alpha(BG_RAISED, 0.0)
                         })
                         .border_1()
-                        .border_color(if menu_open {
-                            hairline_default()
-                        } else {
-                            hairline_subtle()
-                        })
+                        .border_color(hairline_default())
                         .hover(|s| s.bg(c(BG_RAISED)).border_color(hairline_hover()))
                         .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
                         .cursor_pointer()
@@ -178,7 +174,7 @@ pub fn render_list_row(
         .rounded(px(10.))
         .bg(c(BG_CARD))
         .border_1()
-        .border_color(hairline_subtle())
+        .border_color(hairline_default())
         .shadow(top_highlight_shadow())
         .hover(|s| s.bg(c(BG_CARD_HOVER)).border_color(hairline_hover()))
         .flex()
@@ -764,7 +760,7 @@ fn render_overflow_menu(
                 cx.notify();
             }),
         ))
-        .child(div().h(px(1.)).my(px(4.)).bg(hairline_subtle()))
+        .child(div().h(px(1.)).my(px(4.)).bg(hairline_default()))
         .when(is_installed, |el| {
             el.child(menu_item(
                 "trash",

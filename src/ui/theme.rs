@@ -141,10 +141,6 @@ pub fn c_alpha(tok: ColorToken, alpha: f32) -> Rgba {
     r
 }
 
-pub fn hairline_subtle() -> Rgba {
-    rgb(active_palette().border)
-}
-
 pub fn hairline_default() -> Rgba {
     rgb(active_palette().border)
 }
@@ -313,7 +309,6 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "download" => outline!(
             r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>"#
         ),
-        "check" => outline!(r#"<polyline points="20 6 9 17 4 12"/>"#),
         "trash" => outline!(
             r#"<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#
         ),
@@ -347,7 +342,6 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
             r#"<path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>"#
         ),
         "code" => outline!(r#"<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>"#),
-        "clock" => outline!(r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#),
         "chevron-right" => outline!(r#"<polyline points="9 18 15 12 9 6"/>"#),
         "chevron-down" => outline!(r#"<polyline points="6 9 12 15 18 9"/>"#),
         "shield" => outline!(r#"<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>"#),
