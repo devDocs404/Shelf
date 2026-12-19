@@ -1,0 +1,235 @@
+name: Test Windows Installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "installer/**"
+      - "scripts/package.ps1"
+      - "scripts/test-setup.ps1"
+      - "build.rs"
+      - "assets/shelf.ico"
+      - "LICENSE"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "vendor/**"
+      - ".github/workflows/test-installer.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test-installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = $null
+          $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if ($cmd) {
+              $iscc = $cmd.Source
+          } else {
+              $roots = @(
+                  ${env:ProgramFiles(x86)},
+                  $env:ProgramFiles,
+                  $env:LOCALAPPDATA
+              )
+              $suffixes = @(
+                  'Inno Setup 7\ISCC.exe',
+                  'Inno Setup 6\ISCC.exe',
+                  'Programs\Inno Setup 7\ISCC.exe',
+                  'Programs\Inno Setup 6\ISCC.exe'
+              )
+              foreach ($root in $roots) {
+                  if (-not $root) { continue }
+                  foreach ($suffix in $suffixes) {
+                      $cand = Join-Path $root $suffix
+                      if (Test-Path -LiteralPath $cand -PathType Leaf) {
+                          $iscc = $cand
+                          break
+                      }
+                  }
+                  if ($iscc) { break }
+              }
+          }
+          if ($iscc) {
+              Write-Host "Found preinstalled Inno Setup compiler: $iscc"
+          } else {
+              Write-Host "No preinstalled ISCC.exe found; scripts/package.ps1 will bootstrap SHA256-verified Inno Setup 7.1.0."
+          }
+
+      - name: Build Release Binary
+        run: cargo build --release --locked
+
+      - name: Package Installer to Temporary Directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactDir = Join-Path $env:RUNNER_TEMP 'shelf-installer-test-artifacts'
+          $logDir = Join-Path $env:RUNNER_TEMP 'shelf-installer-logs'
+          if (Test-Path -LiteralPath $artifactDir) {
+              Remove-Item -LiteralPath $artifactDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+          $scriptPath = (Resolve-Path -LiteralPath 'scripts/package.ps1').ProviderPath
+          $stdoutLog = Join-Path $logDir 'package-stdout.log'
+          $stderrLog = Join-Path $logDir 'package-stderr.log'
+
+          $proc = Start-Process -FilePath 'pwsh' -ArgumentList @(
+              '-NoProfile',
+              '-NonInteractive',
+              '-File',
+              "`"$scriptPath`"",
+              '-SkipBuild',
+              '-OutputDirectory',
+              "`"$artifactDir`""
+          ) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+
+          if (Test-Path -LiteralPath $stdoutLog -PathType Leaf) {
+              Get-Content -LiteralPath $stdoutLog | Write-Host
+          }
+          if (Test-Path -LiteralPath $stderrLog -PathType Leaf) {
+              Get-Content -LiteralPath $stderrLog | Write-Host
+          }
+          if ($proc.ExitCode -ne 0) {
+              throw "scripts/package.ps1 failed with exit code $($proc.ExitCode)."
+          }
+
+          $portable = Join-Path $artifactDir 'Shelf-windows-x86_64.exe'
+          if (-not (Test-Path -LiteralPath $portable -PathType Leaf)) {
+              throw "Missing portable executable in $artifactDir."
+          }
+          $setups = @(Get-ChildItem -LiteralPath $artifactDir -File -Filter 'Shelf-v*-windows-x86_64-setup.exe')
+          if ($setups.Count -ne 1) {
+              throw "Expected 1 setup executable in $artifactDir, found $($setups.Count)."
+          }
+          $setupName = $setups[0].Name
+          foreach ($required in @('Shelf-windows-x86_64.exe.sha256', "$setupName.sha256", 'SHA256SUMS.txt')) {
+              $reqPath = Join-Path $artifactDir $required
+              if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf)) {
+                  throw "Missing expected artifact $required in $artifactDir."
+              }
+          }
+
+      - name: Validate Windows Install and Uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactDir = Join-Path $env:RUNNER_TEMP 'shelf-installer-test-artifacts'
+          $logDir = Join-Path $env:RUNNER_TEMP 'shelf-installer-logs'
+          New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+          $configDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Shelf'
+          $configFile = Join-Path $configDir 'config.json'
+          $sentinel = '{"test_preserve":true}'
+          $createdConfigDir = $false
+          $seededConfig = $false
+
+          if (-not (Test-Path -LiteralPath $configFile -PathType Leaf)) {
+              if (-not (Test-Path -LiteralPath $configDir -PathType Container)) {
+                  New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+                  $createdConfigDir = $true
+              }
+              $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+              [IO.File]::WriteAllText($configFile, $sentinel, $utf8NoBom)
+              $seededConfig = $true
+          }
+
+          try {
+              $scriptPath = (Resolve-Path -LiteralPath 'scripts/test-setup.ps1').ProviderPath
+              $stdoutLog = Join-Path $logDir 'test-setup-stdout.log'
+              $stderrLog = Join-Path $logDir 'test-setup-stderr.log'
+
+              $proc = Start-Process -FilePath 'pwsh' -ArgumentList @(
+                  '-NoProfile',
+                  '-NonInteractive',
+                  '-File',
+                  "`"$scriptPath`"",
+                  '-Directory',
+                  "`"$artifactDir`""
+              ) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+
+              if (Test-Path -LiteralPath $stdoutLog -PathType Leaf) {
+                  Get-Content -LiteralPath $stdoutLog | Write-Host
+              }
+              if (Test-Path -LiteralPath $stderrLog -PathType Leaf) {
+                  Get-Content -LiteralPath $stderrLog | Write-Host
+              }
+              if ($proc.ExitCode -ne 0) {
+                  throw "scripts/test-setup.ps1 failed with exit code $($proc.ExitCode)."
+              }
+
+              if ($seededConfig) {
+                  if (-not (Test-Path -LiteralPath $configFile -PathType Leaf)) {
+                      throw "Seeded user config.json was removed: $configFile"
+                  }
+                  $actual = [IO.File]::ReadAllText($configFile, [System.Text.Encoding]::UTF8)
+                  if ($actual -cne $sentinel) {
+                      throw "Seeded user config.json was modified."
+                  }
+                  Write-Host 'PASS: Seeded user config.json remained intact'
+              }
+          } finally {
+              if ($seededConfig -and (Test-Path -LiteralPath $configFile -PathType Leaf)) {
+                  Remove-Item -LiteralPath $configFile -Force -ErrorAction SilentlyContinue
+              }
+              if ($createdConfigDir -and (Test-Path -LiteralPath $configDir -PathType Container)) {
+                  $remaining = @(Get-ChildItem -LiteralPath $configDir -Force -ErrorAction SilentlyContinue)
+                  if ($remaining.Count -eq 0) {
+                      Remove-Item -LiteralPath $configDir -Force -ErrorAction SilentlyContinue
+                  }
+              }
+          }
+
+      - name: Report Failure Logs
+        if: failure()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $logDir = Join-Path $env:RUNNER_TEMP 'shelf-installer-logs'
+          if (-not (Test-Path -LiteralPath $logDir -PathType Container)) {
+              Write-Host 'No installer log directory found.'
+              exit 0
+          }
+          $logs = @(Get-ChildItem -LiteralPath $logDir -File -Filter '*.log' | Sort-Object Name)
+          if ($logs.Count -eq 0) {
+              Write-Host 'No installer log files found.'
+              exit 0
+          }
+          $summaryLines = @('### Windows Installer Test Failure Logs')
+          foreach ($log in $logs) {
+              $summaryLines += ''
+              $summaryLines += "#### $($log.Name) (last 80 lines)"
+              $summaryLines += '```text'
+              $summaryLines += @(Get-Content -LiteralPath $log.FullName -Tail 80)
+              $summaryLines += '```'
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summaryLines -join "`n") -Encoding UTF8
+          }
+
+      - name: Upload Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-test-logs
+          path: ${{ runner.temp }}/shelf-installer-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 7
