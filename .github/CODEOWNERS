@@ -1,0 +1,5 @@
+# Community catalog additions and schema changes require approved maintainer review.
+/catalog/community.json @devDocs404
+/catalog/schema.json @devDocs404
+/.github/CODEOWNERS @devDocs404
+/.github/workflows/validate-catalog.yml @devDocs404

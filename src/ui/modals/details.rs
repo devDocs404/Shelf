@@ -51,7 +51,13 @@ pub(super) fn render_details_drawer(
     let id_action = app.id.clone();
     let id_folder = app.id.clone();
     let id_uninst = app.id.clone();
+    let id_edit = app.id.clone();
+    let id_remove = app.id.clone();
+    let id_suggest = app.id.clone();
+    let id_hide = app.id.clone();
     let id_retry = app.id.clone();
+    let is_user_added = app.user_added;
+    let is_installed = installed.is_some();
     let repo_url = format!("https://github.com/{}", app.source.repo());
     let readme_url = format!("{repo_url}#readme");
     let website_url = repo_meta
@@ -443,6 +449,47 @@ pub(super) fn render_details_drawer(
                                             let _ = platform::open_url(&site);
                                         }),
                                     ))
+                                })
+                                .when(is_user_added, |el| {
+                                    el.child(secondary_btn(
+                                        "drawer-edit",
+                                        "Edit",
+                                        cx.listener(move |s, _, window, cx| {
+                                            s.open_edit_app_modal(&id_edit, window, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(danger_btn(
+                                        "drawer-remove",
+                                        "Remove",
+                                        cx.listener(move |s, _, _, cx| {
+                                            s.open_remove_personal_modal(id_remove.clone());
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .when(!is_user_added, |el| {
+                                    el.child(secondary_btn(
+                                        "drawer-suggest-edit",
+                                        "Suggest edit",
+                                        cx.listener(move |s, _, _, cx| {
+                                            s.submit_community_edit(&id_suggest);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .when(
+                                        !is_installed,
+                                        |sub| {
+                                            sub.child(secondary_btn(
+                                                "drawer-hide",
+                                                "Hide",
+                                                cx.listener(move |s, _, _, cx| {
+                                                    s.hide_community_app(&id_hide);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        },
+                                    )
                                 })
                                 .child(secondary_btn(
                                     "drawer-gh",

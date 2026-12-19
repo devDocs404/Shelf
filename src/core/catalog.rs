@@ -7,6 +7,16 @@ const EMBEDDED_DEFAULT_CATALOG: &str = include_str!("../../catalog/community.jso
 pub const DEFAULT_COMMUNITY_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/devDocs404/Shelf/main/catalog/community.json";
 
+/// Public repository URL used for Community catalog submission issue forms.
+pub const COMMUNITY_REPO_URL: &str = "https://github.com/devDocs404/Shelf";
+
+/// Kind of Community catalog request opened on GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommunitySubmissionKind {
+    NewApp,
+    EditApp,
+}
+
 /// Parses the starter catalog embedded in the Shelf executable.
 pub fn load_embedded_catalog() -> Result<Catalog, String> {
     serde_json::from_str(EMBEDDED_DEFAULT_CATALOG)
@@ -65,6 +75,274 @@ pub fn register_custom_app(config: &mut ShelfConfig, mut app: CatalogApp) -> boo
     }
     config.custom_apps.push(app);
     true
+}
+
+/// Replaces an existing personal app entry in place and clears any stale hidden ID for it.
+pub fn update_custom_app(config: &mut ShelfConfig, mut app: CatalogApp) -> bool {
+    let Some(existing) = config
+        .custom_apps
+        .iter_mut()
+        .find(|existing| existing.id == app.id)
+    else {
+        return false;
+    };
+    app.user_added = true;
+    *existing = app;
+    config.hidden_app_ids.retain(|id| id != &existing.id);
+    true
+}
+
+/// Removes a personal app from `config.custom_apps` without hiding any Community app.
+pub fn remove_personal_app(config: &mut ShelfConfig, app_id: &str) -> bool {
+    let before = config.custom_apps.len();
+    config.custom_apps.retain(|a| a.id != app_id);
+    config.custom_apps.len() != before
+}
+
+/// Hides a Community app locally without affecting personal apps.
+pub fn hide_community_app(config: &mut ShelfConfig, app_id: &str) -> bool {
+    if config.hidden_app_ids.iter().any(|id| id == app_id) {
+        return false;
+    }
+    config.hidden_app_ids.push(app_id.to_string());
+    true
+}
+
+/// Restores a previously hidden Community app.
+pub fn restore_community_app(config: &mut ShelfConfig, app_id: &str) -> bool {
+    let before = config.hidden_app_ids.len();
+    config.hidden_app_ids.retain(|id| id != app_id);
+    config.hidden_app_ids.len() != before
+}
+
+/// Restores all hidden Community apps and returns the count cleared.
+pub fn restore_all_community_apps(config: &mut ShelfConfig) -> usize {
+    let count = config.hidden_app_ids.len();
+    config.hidden_app_ids.clear();
+    count
+}
+
+/// Returns deduplicated `(id, display_name)` pairs for hidden Community apps not shadowed by `custom`.
+pub fn hidden_community_apps(
+    base: &Catalog,
+    remote: Option<&Catalog>,
+    custom: &[CatalogApp],
+    hidden_app_ids: &[String],
+) -> Vec<(String, String)> {
+    let mut names = std::collections::HashMap::<&str, &str>::new();
+    for app in &base.apps {
+        names.insert(app.id.as_str(), app.name.as_str());
+    }
+    if let Some(rem) = remote {
+        for app in &rem.apps {
+            names.insert(app.id.as_str(), app.name.as_str());
+        }
+    }
+    let custom_ids: HashSet<&str> = custom.iter().map(|a| a.id.as_str()).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in hidden_app_ids {
+        let key = id.as_str();
+        if custom_ids.contains(key) || !seen.insert(key) {
+            continue;
+        }
+        let label = names.get(key).copied().unwrap_or(key).to_string();
+        out.push((id.clone(), label));
+    }
+    out
+}
+
+fn is_schema_catalog_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_hex_accent(hex: &str) -> bool {
+    hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Formats an app as a schema-valid `catalog/community.json` entry (never sets `user_added`).
+pub fn format_community_catalog_entry(app: &CatalogApp) -> Result<String, String> {
+    validate_catalog_app(app)?;
+
+    let name = app.name.trim();
+    let tagline = app.tagline.trim();
+    let author = app.author.trim();
+    let category = app.category.trim();
+    for (field, val) in [
+        ("Name", name),
+        ("Tagline", tagline),
+        ("Author", author),
+        ("Category", category),
+    ] {
+        if val.is_empty() {
+            return Err(format!("{field} cannot be empty for Community submission"));
+        }
+    }
+
+    let id = if is_schema_catalog_id(&app.id) {
+        app.id.clone()
+    } else {
+        super::model::make_safe_app_id(&app.id)
+    };
+    let accent = if is_valid_hex_accent(&app.accent) {
+        app.accent.clone()
+    } else {
+        "#58A6FF".to_string()
+    };
+
+    let mut entry = serde_json::Map::new();
+    entry.insert("id".into(), serde_json::Value::String(id));
+    entry.insert("name".into(), serde_json::Value::String(name.to_string()));
+    entry.insert(
+        "tagline".into(),
+        serde_json::Value::String(tagline.to_string()),
+    );
+    entry.insert(
+        "author".into(),
+        serde_json::Value::String(author.to_string()),
+    );
+    entry.insert(
+        "category".into(),
+        serde_json::Value::String(category.to_string()),
+    );
+    entry.insert("accent".into(), serde_json::Value::String(accent));
+
+    if let Some(icon_url) = app
+        .icon_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        super::github::validate_https_url(icon_url)?;
+        entry.insert(
+            "icon_url".into(),
+            serde_json::Value::String(icon_url.to_string()),
+        );
+    }
+    if let Some(homepage) = app
+        .homepage
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        super::github::validate_https_url(homepage)?;
+        entry.insert(
+            "homepage".into(),
+            serde_json::Value::String(homepage.to_string()),
+        );
+    }
+
+    let super::model::AppSource::GithubRelease {
+        repo,
+        asset_patterns,
+        exclude_patterns,
+        checksum_patterns,
+        executable,
+        install_kind,
+        silent_args,
+    } = &app.source;
+
+    let mut source = serde_json::Map::new();
+    source.insert(
+        "type".into(),
+        serde_json::Value::String("github_release".into()),
+    );
+    source.insert("repo".into(), serde_json::Value::String(repo.clone()));
+    if !asset_patterns.is_empty() {
+        source.insert(
+            "asset_patterns".into(),
+            serde_json::to_value(asset_patterns)
+                .map_err(|e| format!("Failed to serialize asset patterns: {e}"))?,
+        );
+    }
+    if !exclude_patterns.is_empty() {
+        source.insert(
+            "exclude_patterns".into(),
+            serde_json::to_value(exclude_patterns)
+                .map_err(|e| format!("Failed to serialize exclude patterns: {e}"))?,
+        );
+    }
+    if !checksum_patterns.is_empty() {
+        source.insert(
+            "checksum_patterns".into(),
+            serde_json::to_value(checksum_patterns)
+                .map_err(|e| format!("Failed to serialize checksum patterns: {e}"))?,
+        );
+    }
+    if let Some(exe) = executable
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        source.insert(
+            "executable".into(),
+            serde_json::Value::String(exe.to_string()),
+        );
+    }
+    source.insert(
+        "install_kind".into(),
+        serde_json::to_value(install_kind)
+            .map_err(|e| format!("Failed to serialize install kind: {e}"))?,
+    );
+    if let Some(args) = silent_args {
+        source.insert(
+            "silent_args".into(),
+            serde_json::to_value(args)
+                .map_err(|e| format!("Failed to serialize silent args: {e}"))?,
+        );
+    }
+    entry.insert("source".into(), serde_json::Value::Object(source));
+
+    serde_json::to_string_pretty(&serde_json::Value::Object(entry))
+        .map_err(|e| format!("Failed to format catalog entry JSON: {e}"))
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Builds a pre-filled GitHub Issue Form URL for a maintainer-reviewed Community catalog change.
+pub fn build_community_issue_url(
+    app: &CatalogApp,
+    kind: CommunitySubmissionKind,
+) -> Result<String, String> {
+    let json = format_community_catalog_entry(app)?;
+    let (request_type, title) = match kind {
+        CommunitySubmissionKind::NewApp => {
+            ("Add new app", format!("[Catalog]: Add {}", app.name.trim()))
+        }
+        CommunitySubmissionKind::EditApp => (
+            "Update existing app",
+            format!("[Catalog]: Update {}", app.name.trim()),
+        ),
+    };
+    let base_url = format!(
+        "{COMMUNITY_REPO_URL}/issues/new?template=community-app.yml&title={}&request_type={}&repo={}",
+        percent_encode_query(&title),
+        percent_encode_query(request_type),
+        percent_encode_query(app.source.repo()),
+    );
+    let full_url = format!("{base_url}&catalog_json={}", percent_encode_query(&json));
+    // Omit large JSON payloads so Windows ShellExecuteW does not reject oversized URLs.
+    let final_url = if full_url.len() <= 4000 {
+        full_url
+    } else {
+        base_url
+    };
+    super::github::validate_https_url(&final_url)?;
+    Ok(final_url)
 }
 
 /// Merges embedded default catalog, optional remote catalog, and user-added apps.
@@ -200,18 +478,14 @@ mod tests {
         let mut custom_without_icon = sample_app("bench", "Bench");
         custom_without_icon.icon_url = None;
 
-        let merged = merge_catalogs(
-            base.clone(),
-            None,
-            &[custom_without_icon],
-            &[],
-            true,
-        );
+        let merged = merge_catalogs(base.clone(), None, &[custom_without_icon], &[], true);
         let bench = merged.iter().find(|a| a.id == "bench").unwrap();
         assert!(bench.user_added);
         assert_eq!(
             bench.icon_url.as_deref(),
-            Some("https://raw.githubusercontent.com/devDocs404/Bench/main/src-tauri/icons/128x128.png")
+            Some(
+                "https://raw.githubusercontent.com/devDocs404/Bench/main/src-tauri/icons/128x128.png"
+            )
         );
 
         let mut custom_with_icon = sample_app("bench", "Bench");
@@ -444,5 +718,131 @@ mod tests {
 
         let cat = load_embedded_catalog().unwrap();
         assert!(validate_catalog(&cat).is_ok());
+    }
+
+    #[test]
+    fn personal_app_update_and_remove_do_not_hide_community_apps() {
+        let mut config = ShelfConfig {
+            hidden_app_ids: vec!["bench".to_string()],
+            ..Default::default()
+        };
+        let mut app = sample_app("bench", "Bench Personal");
+        assert!(register_custom_app(&mut config, app.clone()));
+        assert!(!config.hidden_app_ids.contains(&"bench".to_string()));
+
+        // Updating replaces in place, marks user_added, and clears stale hidden IDs.
+        config.hidden_app_ids.push("bench".to_string());
+        app.name = "Bench Edited".into();
+        app.user_added = false;
+        assert!(update_custom_app(&mut config, app));
+        assert_eq!(config.custom_apps.len(), 1);
+        assert_eq!(config.custom_apps[0].name, "Bench Edited");
+        assert!(config.custom_apps[0].user_added);
+        assert!(!config.hidden_app_ids.contains(&"bench".to_string()));
+        assert!(!update_custom_app(
+            &mut config,
+            sample_app("missing", "Missing")
+        ));
+
+        // Removing a personal app must NOT add its ID to hidden_app_ids.
+        assert!(remove_personal_app(&mut config, "bench"));
+        assert!(config.custom_apps.is_empty());
+        assert!(!config.hidden_app_ids.contains(&"bench".to_string()));
+        assert!(!remove_personal_app(&mut config, "bench"));
+    }
+
+    #[test]
+    fn hide_and_restore_community_apps_lifecycle() {
+        let base = load_embedded_catalog().unwrap();
+        let remote = Catalog {
+            version: 1,
+            name: "Remote".into(),
+            apps: vec![
+                sample_app("bench", "Bench Remote"),
+                sample_app("rem-only", "Remote App"),
+            ],
+        };
+        let mut config = ShelfConfig::default();
+
+        assert!(hide_community_app(&mut config, "bench"));
+        assert!(!hide_community_app(&mut config, "bench"));
+        assert!(hide_community_app(&mut config, "rem-only"));
+        assert!(hide_community_app(&mut config, "shadowed"));
+
+        let custom = vec![sample_app("shadowed", "Shadowed Personal")];
+        let hidden = hidden_community_apps(&base, Some(&remote), &custom, &config.hidden_app_ids);
+        assert_eq!(
+            hidden,
+            vec![
+                ("bench".to_string(), "Bench Remote".to_string()),
+                ("rem-only".to_string(), "Remote App".to_string()),
+            ]
+        );
+
+        assert!(restore_community_app(&mut config, "bench"));
+        assert!(!restore_community_app(&mut config, "bench"));
+        assert_eq!(config.hidden_app_ids, vec!["rem-only", "shadowed"]);
+
+        assert_eq!(restore_all_community_apps(&mut config), 2);
+        assert!(config.hidden_app_ids.is_empty());
+    }
+
+    #[test]
+    fn community_submission_json_conforms_to_schema_and_builds_safe_issue_url() {
+        let mut app = sample_app("My_App", "My App");
+        app.accent = "invalid".into();
+        app.icon_url = Some("https://example.com/icon.png".into());
+        app.homepage = Some("https://example.com".into());
+        app.user_added = true;
+        let AppSource::GithubRelease {
+            asset_patterns,
+            executable,
+            ..
+        } = &mut app.source;
+        *asset_patterns = vec!["*win*.zip".into()];
+        *executable = Some("myapp.exe".into());
+
+        let json_str = format_community_catalog_entry(&app).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["id"], "my-app");
+        assert_eq!(val["accent"], "#58A6FF");
+        assert!(val.get("user_added").is_none());
+        assert_eq!(val["source"]["type"], "github_release");
+        assert_eq!(val["source"]["executable"], "myapp.exe");
+        assert_eq!(val["source"]["asset_patterns"][0], "*win*.zip");
+
+        let new_url = build_community_issue_url(&app, CommunitySubmissionKind::NewApp).unwrap();
+        assert!(new_url.starts_with(
+            "https://github.com/devDocs404/Shelf/issues/new?template=community-app.yml&"
+        ));
+        assert!(new_url.contains("request_type=Add%20new%20app"));
+        assert!(new_url.contains("catalog_json="));
+        assert!(crate::platform::validate_http_url(&new_url).is_ok());
+
+        let edit_url = build_community_issue_url(&app, CommunitySubmissionKind::EditApp).unwrap();
+        assert!(edit_url.contains("request_type=Update%20existing%20app"));
+        assert!(crate::platform::validate_http_url(&edit_url).is_ok());
+
+        // Rejects unsafe URLs and filenames.
+        let mut bad_home = app.clone();
+        bad_home.homepage = Some("http://insecure.example.com".into());
+        assert!(format_community_catalog_entry(&bad_home).is_err());
+
+        let mut bad_icon = app.clone();
+        bad_icon.icon_url = Some("javascript:alert(1)".into());
+        assert!(format_community_catalog_entry(&bad_icon).is_err());
+
+        let mut bad_exe = app.clone();
+        let AppSource::GithubRelease { executable, .. } = &mut bad_exe.source;
+        *executable = Some("../evil.exe".into());
+        assert!(format_community_catalog_entry(&bad_exe).is_err());
+
+        // Drops catalog_json when the encoded URL would exceed 4000 bytes.
+        let mut huge = app;
+        huge.tagline = "a".repeat(3500);
+        let huge_url = build_community_issue_url(&huge, CommunitySubmissionKind::NewApp).unwrap();
+        assert!(!huge_url.contains("catalog_json="));
+        assert!(huge_url.len() <= 4000);
+        assert!(crate::platform::validate_http_url(&huge_url).is_ok());
     }
 }

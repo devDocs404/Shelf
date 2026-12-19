@@ -2,9 +2,6 @@ name: Validate Community Catalog
 
 on:
   pull_request:
-    paths:
-      - 'catalog/community.json'
-      - 'catalog/schema.json'
   push:
     branches: [main]
     paths:

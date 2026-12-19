@@ -4,8 +4,8 @@ use super::{
         ACCENT_STEEL, BG_CARD, BG_CARD_HOVER, BG_DEEPEST, BG_RAISED, BG_RAISED_ACTIVE,
         BG_RAISED_HOVER, FONT_MONO, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER,
         PRIMARY_BTN_TEXT, SEMANTIC_NEGATIVE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, c_alpha,
-        floating_shadow, hairline_default, hairline_hover, svg_icon,
-        top_highlight_shadow, with_alpha,
+        floating_shadow, hairline_default, hairline_hover, svg_icon, top_highlight_shadow,
+        with_alpha,
     },
 };
 use gpui::{prelude::*, *};
@@ -145,7 +145,9 @@ pub fn render_grid_card(
                 ),
         )
         .child(render_card_action_area(app, &status, release, job, cx))
-        .when(menu_open, |el| el.child(render_overflow_menu(app, &status, cx)))
+        .when(menu_open, |el| {
+            el.child(render_overflow_menu(app, &status, cx))
+        })
 }
 
 pub fn render_list_row(
@@ -219,10 +221,7 @@ pub fn render_list_row(
                                 )
                                 .when(has_update, |el| {
                                     el.child(
-                                        div()
-                                            .size(px(6.))
-                                            .rounded(px(99.))
-                                            .bg(c(ACCENT_STEEL)),
+                                        div().size(px(6.)).rounded(px(99.)).bg(c(ACCENT_STEEL)),
                                     )
                                 })
                                 .child(
@@ -308,7 +307,9 @@ pub fn render_list_row(
                         .child(svg_icon("more", 14., c(TEXT_SECONDARY))),
                 ),
         )
-        .when(menu_open, |el| el.child(render_overflow_menu(app, &status, cx)))
+        .when(menu_open, |el| {
+            el.child(render_overflow_menu(app, &status, cx))
+        })
 }
 
 fn render_author_meta(app: &CatalogApp, repo_meta: Option<&RepoMetadata>) -> Div {
@@ -342,12 +343,7 @@ fn render_author_meta(app: &CatalogApp, repo_meta: Option<&RepoMetadata>) -> Div
 }
 
 /// Recessed machined bay framing either real app artwork or a clean flat monogram emblem.
-pub fn render_app_icon(
-    app_state: &ShelfApp,
-    app: &CatalogApp,
-    accent: Rgba,
-    size_px: f32,
-) -> Div {
+pub fn render_app_icon(app_state: &ShelfApp, app: &CatalogApp, accent: Rgba, size_px: f32) -> Div {
     let outer_radius = if size_px >= 50.0 { 10.0 } else { 8.0 };
     let pad = 4.0;
     let inner_size = size_px - (pad * 2.0);
@@ -655,15 +651,19 @@ fn render_overflow_menu(
 ) -> Stateful<Div> {
     let is_installed = !matches!(status, AppStatus::NotInstalled);
     let is_update = matches!(status, AppStatus::UpdateAvailable { .. });
+    let is_user_added = app.user_added;
 
     let id_open = app.id.clone();
     let id_install = app.id.clone();
     let id_check = app.id.clone();
     let id_details = app.id.clone();
+    let id_edit = app.id.clone();
+    let id_suggest = app.id.clone();
     let id_folder = app.id.clone();
     let id_shortcut = app.id.clone();
     let id_uninst = app.id.clone();
     let id_remove = app.id.clone();
+    let id_hide = app.id.clone();
     let repo_url = format!("https://github.com/{}", app.source.repo());
 
     div()
@@ -750,6 +750,29 @@ fn render_overflow_menu(
                 }),
             ))
         })
+        .when(is_user_added, |el| {
+            el.child(menu_item(
+                "edit",
+                "Edit app",
+                false,
+                cx.listener(move |s, _, window, cx| {
+                    s.open_edit_app_modal(&id_edit, window, cx);
+                    cx.notify();
+                }),
+            ))
+        })
+        .when(!is_user_added, |el| {
+            el.child(menu_item(
+                "edit",
+                "Suggest edit",
+                false,
+                cx.listener(move |s, _, _, cx| {
+                    s.open_menu_app = None;
+                    s.submit_community_edit(&id_suggest);
+                    cx.notify();
+                }),
+            ))
+        })
         .child(menu_item(
             "external-link",
             "View on GitHub",
@@ -772,14 +795,25 @@ fn render_overflow_menu(
                 }),
             ))
         })
-        .when(!is_installed, |el| {
+        .when(is_user_added, |el| {
             el.child(menu_item(
                 "trash",
-                "Remove from Shelf",
+                "Remove from My Apps",
                 true,
                 cx.listener(move |s, _, _, cx| {
+                    s.open_remove_personal_modal(id_remove.clone());
+                    cx.notify();
+                }),
+            ))
+        })
+        .when(!is_user_added && !is_installed, |el| {
+            el.child(menu_item(
+                "eye-off",
+                "Hide app",
+                false,
+                cx.listener(move |s, _, _, cx| {
                     s.open_menu_app = None;
-                    s.remove_custom_app(&id_remove);
+                    s.hide_community_app(&id_hide);
                     cx.notify();
                 }),
             ))

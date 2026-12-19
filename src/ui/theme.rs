@@ -1,11 +1,11 @@
 use gpui::{
-    AssetSource, BoxShadow, Div, Hsla, ParentElement, Result, Rgba, SharedString, Styled, Svg,
-    div, point, px, rgb, rgba, svg,
+    AssetSource, BoxShadow, Div, Hsla, ParentElement, Result, Rgba, SharedString, Styled, Svg, div,
+    point, px, rgb, rgba, svg,
 };
 use gpui_component::Theme;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use suite_tokens::{App as SuiteApp, Mode as SuiteMode, palette as suite_palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,9 +223,7 @@ pub fn configure_gpui_theme(cx: &mut gpui::App) {
     static FONTS_LOADED: OnceLock<()> = OnceLock::new();
     FONTS_LOADED.get_or_init(|| {
         let _ = cx.text_system().add_fonts(vec![
-            std::borrow::Cow::Borrowed(include_bytes!(
-                "../../vendor/suite-tokens/fonts/Geist.ttf"
-            )),
+            std::borrow::Cow::Borrowed(include_bytes!("../../vendor/suite-tokens/fonts/Geist.ttf")),
             std::borrow::Cow::Borrowed(include_bytes!(
                 "../../vendor/suite-tokens/fonts/GeistMono.ttf"
             )),
@@ -303,9 +301,7 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "grid" => outline!(
             r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#
         ),
-        "list" => outline!(
-            r#"<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>"#
-        ),
+        "list" => outline!(r#"<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>"#),
         "download" => outline!(
             r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>"#
         ),
@@ -321,7 +317,9 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "arrow-up" => outline!(
             r#"<circle cx="12" cy="12" r="10"/><polyline points="16 12 12 8 8 12"/><line x1="12" y1="16" x2="12" y2="8"/>"#
         ),
-        "x" => outline!(r#"<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>"#),
+        "x" => outline!(
+            r#"<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>"#
+        ),
         "play" => outline!(r#"<polygon points="6 4 20 12 6 20 6 4"/>"#),
         "github" => outline!(
             r#"<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>"#
@@ -341,16 +339,26 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "scale" => outline!(
             r#"<path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>"#
         ),
-        "code" => outline!(r#"<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>"#),
+        "code" => {
+            outline!(r#"<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>"#)
+        }
         "chevron-right" => outline!(r#"<polyline points="9 18 15 12 9 6"/>"#),
         "chevron-down" => outline!(r#"<polyline points="6 9 12 15 18 9"/>"#),
         "shield" => outline!(r#"<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>"#),
+        "edit" => outline!(
+            r#"<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>"#
+        ),
+        "eye-off" => outline!(
+            r#"<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>"#
+        ),
         "window-minimize" => outline!(r#"<line x1="5" y1="12" x2="19" y2="12"/>"#),
         "window-maximize" => outline!(r#"<rect x="5" y="5" width="14" height="14" rx="1"/>"#),
         "window-restore" => outline!(
             r#"<rect x="8" y="4" width="12" height="12" rx="1"/><path d="M4 8v11a1 1 0 0 0 1 1h11"/>"#
         ),
-        "window-close" => outline!(r#"<line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>"#),
+        "window-close" => outline!(
+            r#"<line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>"#
+        ),
         _ => return None,
     })
 }

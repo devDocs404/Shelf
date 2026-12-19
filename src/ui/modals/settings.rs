@@ -75,6 +75,13 @@ pub(super) fn render_settings_modal(
 
     let community_count = app_state.apps.iter().filter(|a| !a.user_added).count();
     let my_apps_count = app_state.config.custom_apps.len();
+    let hidden_apps = shelf::core::catalog::hidden_community_apps(
+        &app_state.base_catalog,
+        app_state.remote_catalog.as_ref(),
+        &app_state.config.custom_apps,
+        &app_state.config.hidden_app_ids,
+    );
+    let hidden_count = hidden_apps.len();
     let catalog_status = if !enable_community {
         "Community apps disabled".to_string()
     } else if app_state.syncing_catalog {
@@ -245,7 +252,73 @@ pub(super) fn render_settings_modal(
                                         }),
                                     ))
                                 }),
-                        ),
+                        )
+                        .when(!hidden_apps.is_empty(), |el| {
+                            el.child(div().h(px(1.)).bg(hairline_default()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c(TEXT_SECONDARY))
+                                                .child(format!(
+                                                    "Hidden community apps ({hidden_count})"
+                                                )),
+                                        )
+                                        .child(secondary_btn(
+                                            "settings-restore-all-hidden",
+                                            "Restore all",
+                                            cx.listener(|s, _, _, cx| {
+                                                s.restore_all_community_apps();
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                                .child(
+                                    div().flex().flex_row().flex_wrap().gap(px(6.)).children(
+                                        hidden_apps.into_iter().map(|(id, label)| {
+                                            let id_restore = id.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "restore-hidden-{id}"
+                                                )))
+                                                .h(px(28.))
+                                                .px(px(10.))
+                                                .rounded(px(6.))
+                                                .bg(c(BG_RAISED))
+                                                .border_1()
+                                                .border_color(hairline_default())
+                                                .hover(|s| s.border_color(hairline_hover()))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(12.))
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    s.restore_community_app(&id_restore);
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_color(c(TEXT_PRIMARY))
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(c(SEMANTIC_POSITIVE))
+                                                        .child("Restore"),
+                                                )
+                                        }),
+                                    ),
+                                )
+                        }),
                 )
                 .child(
                     div()

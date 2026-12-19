@@ -2,6 +2,11 @@
 
 Thank you for helping grow Shelf and the Community Windows App Catalog!
 
+## Personal vs. Community Apps
+
+- **Personal / self-hosted apps:** Add, edit, and remove public or private GitHub repositories directly inside Shelf (**Add app**). These stay local to your device and require no approval.
+- **Community catalog:** Changes to [`catalog/community.json`](catalog/community.json) are maintainer-approved (`.github/CODEOWNERS` requires `@devDocs404` review plus the `validate` CI check). Use **Submit to Community** or **Suggest edit** in Shelf to open a pre-filled [Community Catalog Submission](.github/ISSUE_TEMPLATE/community-app.yml) issue, or open a pull request.
+
 ## Adding an App to the Community Catalog
 
 The built-in Community Catalog lives in [`catalog/community.json`](catalog/community.json) and is validated against [`catalog/schema.json`](catalog/schema.json).

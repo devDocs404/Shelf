@@ -2,10 +2,10 @@ use super::{
     card, modals,
     theme::{
         ACCENT_STEEL, BG_CARD, BG_DEEPEST, BG_PAGE, BG_RAISED, BG_RAISED_ACTIVE, BG_RAISED_HOVER,
-        FONT_MONO, FONT_UI, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER, PRIMARY_BTN_TEXT,
-        SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, ShelfAssets, TEXT_MUTED, TEXT_PRIMARY,
-        TEXT_SECONDARY, active_palette, c, c_alpha, configure_gpui_theme, floating_shadow,
-        hairline_default, hairline_hover, is_light, keycap, parse_hex_rgb,
+        FONT_MONO, FONT_UI, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER,
+        PRIMARY_BTN_TEXT, SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, ShelfAssets, TEXT_MUTED,
+        TEXT_PRIMARY, TEXT_SECONDARY, active_palette, c, c_alpha, configure_gpui_theme,
+        floating_shadow, hairline_default, hairline_hover, is_light, keycap, parse_hex_rgb,
         refresh_system_theme, svg_icon, top_highlight_shadow,
     },
 };
@@ -17,12 +17,13 @@ use gpui_component::{
 };
 use shelf::{
     core::{
-        catalog, github, installer,
+        catalog::{self, CommunitySubmissionKind},
+        github, installer,
         model::{
-            AppStatus, Catalog, CatalogApp, InstalledApp, ReadmeCacheEntry, ReleaseCache,
-            ReleaseInfo, RepoCache, RepoMetadata, ShelfConfig, ShelfState, TaskPhase, TaskProgress,
-            compute_app_status, format_bytes, is_update_available, is_valid_app_id,
-            sanitize_path_label, unix_now,
+            AppSource, AppStatus, Catalog, CatalogApp, InstallKind, InstalledApp, ReadmeCacheEntry,
+            ReleaseCache, ReleaseInfo, RepoCache, RepoMetadata, ShelfConfig, ShelfState, TaskPhase,
+            TaskProgress, compute_app_status, format_bytes, is_update_available, is_valid_app_id,
+            normalize_repo_slug, sanitize_path_label, unix_now,
         },
         self_update,
         storage::{self, StoragePaths},
@@ -111,17 +112,25 @@ pub enum WinCtrlAction {
 
 #[derive(Clone)]
 pub struct AddAppDraft {
+    pub editing_app_id: Option<String>,
     pub repo_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
     pub tagline_input: Entity<InputState>,
     pub category_input: Entity<InputState>,
     pub icon_url_input: Entity<InputState>,
+    pub asset_pattern_input: Entity<InputState>,
+    pub executable_input: Entity<InputState>,
+    pub install_kind: InstallKind,
+    pub show_advanced: bool,
     pub accent: String,
     pub probing: bool,
     pub probe_error: Option<String>,
     pub probed_app: Option<CatalogApp>,
     pub probed_release: Option<ReleaseInfo>,
     pub probed_meta: Option<RepoMetadata>,
+    pub last_auto_name: String,
+    pub last_auto_tagline: String,
+    pub last_auto_icon: String,
 }
 
 pub struct SettingsDraft {
@@ -143,6 +152,7 @@ pub enum ModalState {
     AddApp(Box<AddAppDraft>),
     Settings(SettingsDraft),
     ConfirmUninstall(String),
+    ConfirmRemovePersonal(String),
 }
 
 pub struct ActiveJob {
@@ -247,6 +257,7 @@ pub struct ShelfApp {
     pub open_menu_app: Option<String>,
     pub modal: ModalState,
     pub uninstall_preview_bytes: Option<(String, u64)>,
+    pub pending_remove_after_uninstall: BTreeSet<String>,
     pub active_jobs: BTreeMap<String, ActiveJob>,
     pub checking_updates: bool,
     pub syncing_catalog: bool,
@@ -389,6 +400,7 @@ impl ShelfApp {
             open_menu_app: None,
             modal: ModalState::None,
             uninstall_preview_bytes: None,
+            pending_remove_after_uninstall: BTreeSet::new(),
             active_jobs: BTreeMap::new(),
             checking_updates: false,
             syncing_catalog: false,
@@ -517,7 +529,10 @@ impl ShelfApp {
                 let _ = storage::save_release_cache(&self.paths, &self.release_cache);
                 let _ = storage::save_repo_cache(&self.paths, &self.repo_cache);
             }
-            WorkerEvent::RemoteCatalogSynced { res, is_default_feed } => {
+            WorkerEvent::RemoteCatalogSynced {
+                res,
+                is_default_feed,
+            } => {
                 self.syncing_catalog = false;
                 match res {
                     Ok(cat) => {
@@ -532,8 +547,7 @@ impl ShelfApp {
                     }
                     Err(err) => {
                         // Silently fall back to embedded community.json when default feed returns 404.
-                        let is_unpushed_default =
-                            is_default_feed && err.contains("HTTP 404");
+                        let is_unpushed_default = is_default_feed && err.contains("HTTP 404");
                         if !is_unpushed_default {
                             self.set_toast(err, true);
                         }
@@ -554,11 +568,8 @@ impl ShelfApp {
                         app.icon_url = Some(url.clone());
                     }
                     if !self.config_load_failed
-                        && let Some(custom) = self
-                            .config
-                            .custom_apps
-                            .iter_mut()
-                            .find(|a| a.id == app_id)
+                        && let Some(custom) =
+                            self.config.custom_apps.iter_mut().find(|a| a.id == app_id)
                         && custom
                             .icon_url
                             .as_deref()
@@ -596,11 +607,37 @@ impl ShelfApp {
             }
             WorkerEvent::UninstallFinished { app_id, result } => {
                 self.active_jobs.remove(&app_id);
+                let remove_after = self.pending_remove_after_uninstall.remove(&app_id);
                 match result {
                     Ok(()) => {
                         let app_name = self.app_name(&app_id);
                         self.state.installed.remove(&app_id);
-                        if let Err(err) = self.persist_state() {
+                        let state_res = self.persist_state();
+                        if remove_after {
+                            let prev_custom = self.config.custom_apps.clone();
+                            catalog::remove_personal_app(&mut self.config, &app_id);
+                            let config_res = self.persist_config();
+                            if config_res.is_err() {
+                                self.config.custom_apps = prev_custom;
+                            } else {
+                                if matches!(
+                                    &self.modal,
+                                    ModalState::Details(id) | ModalState::ConfirmRemovePersonal(id)
+                                        if id == &app_id
+                                ) {
+                                    self.modal = ModalState::None;
+                                }
+                                self.rebuild_merged_apps();
+                            }
+                            if let Err(err) = state_res.and(config_res) {
+                                self.set_toast(err, true);
+                            } else {
+                                self.set_toast(
+                                    format!("Uninstalled and removed {app_name}"),
+                                    false,
+                                );
+                            }
+                        } else if let Err(err) = state_res {
                             self.set_toast(err, true);
                         } else {
                             self.set_toast(format!("Uninstalled {app_name}"), false);
@@ -611,16 +648,46 @@ impl ShelfApp {
                 }
             }
             WorkerEvent::RepoProbed(res) => {
+                let (name_inp, tag_inp, icon_inp, prev_auto_name, prev_auto_tag, prev_auto_icon) =
+                    match &self.modal {
+                        ModalState::AddApp(d) => (
+                            d.name_input.clone(),
+                            d.tagline_input.clone(),
+                            d.icon_url_input.clone(),
+                            d.last_auto_name.clone(),
+                            d.last_auto_tagline.clone(),
+                            d.last_auto_icon.clone(),
+                        ),
+                        _ => return,
+                    };
+                let mut next_autos = None;
+                if let Ok((app, _, _)) = res.as_ref() {
+                    let cur_name = name_inp.read(cx).value().trim().to_string();
+                    let cur_tag = tag_inp.read(cx).value().trim().to_string();
+                    let cur_icon = icon_inp.read(cx).value().trim().to_string();
+                    let new_name = app.name.clone();
+                    let new_tag = app.tagline.clone();
+                    let new_icon = app.icon_url.clone().unwrap_or_default();
+
+                    if cur_name.is_empty() || cur_name == prev_auto_name {
+                        name_inp.update(cx, |s, cx| s.set_value(new_name.clone(), window, cx));
+                    }
+                    if cur_tag.is_empty() || cur_tag == prev_auto_tag {
+                        tag_inp.update(cx, |s, cx| s.set_value(new_tag.clone(), window, cx));
+                    }
+                    if cur_icon.is_empty() || cur_icon == prev_auto_icon {
+                        icon_inp.update(cx, |s, cx| s.set_value(new_icon.clone(), window, cx));
+                    }
+                    next_autos = Some((new_name, new_tag, new_icon));
+                }
                 if let ModalState::AddApp(draft) = &mut self.modal {
                     draft.probing = false;
                     match *res {
                         Ok((app, release, meta)) => {
-                            if let Some(icon_url) = app.icon_url.clone()
-                                && draft.icon_url_input.read(cx).value().trim().is_empty()
-                            {
-                                draft
-                                    .icon_url_input
-                                    .update(cx, |s, cx| s.set_value(icon_url, window, cx));
+                            if let Some((n, t, i)) = next_autos {
+                                draft.last_auto_name = n;
+                                draft.last_auto_tagline = t;
+                                draft.last_auto_icon = i;
                             }
                             draft.probe_error = None;
                             draft.probed_app = Some(app);
@@ -738,12 +805,13 @@ impl ShelfApp {
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = github::fetch_repo_readme(&repo, cached.as_ref(), token.as_deref()).map(
-                |out| match out {
-                    github::ReadmeFetchOutcome::Updated(opt) => opt,
-                    github::ReadmeFetchOutcome::NotModified(entry) => Some(entry),
-                },
-            );
+            let res =
+                github::fetch_repo_readme(&repo, cached.as_ref(), token.as_deref()).map(|out| {
+                    match out {
+                        github::ReadmeFetchOutcome::Updated(opt) => opt,
+                        github::ReadmeFetchOutcome::NotModified(entry) => Some(entry),
+                    }
+                });
             let _ = tx.send(WorkerEvent::ReadmeFetched {
                 app_id,
                 outcome: res,
@@ -1168,7 +1236,32 @@ impl ShelfApp {
         }
     }
 
-    pub fn remove_custom_app(&mut self, app_id: &str) {
+    pub fn open_remove_personal_modal(&mut self, app_id: String) {
+        self.open_menu_app = None;
+        if self.active_jobs.contains_key(&app_id) {
+            self.set_toast(
+                "Cannot remove an app while an operation is in progress",
+                true,
+            );
+            return;
+        }
+        self.uninstall_preview_bytes = None;
+        if let Some(inst) = self.state.installed.get(&app_id)
+            && inst.install_kind.is_portable()
+            && inst.install_dir.exists()
+        {
+            let dir = inst.install_dir.clone();
+            let id = app_id.clone();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let bytes = storage::dir_size_bytes(&dir);
+                let _ = tx.send(WorkerEvent::UninstallPreviewSize { app_id: id, bytes });
+            });
+        }
+        self.modal = ModalState::ConfirmRemovePersonal(app_id);
+    }
+
+    pub fn remove_personal_app_only(&mut self, app_id: &str) {
         if self.config_load_failed {
             self.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
             return;
@@ -1180,25 +1273,180 @@ impl ShelfApp {
             );
             return;
         }
-        let prev_custom = self.config.custom_apps.clone();
-        let prev_hidden = self.config.hidden_app_ids.clone();
-        self.config.custom_apps.retain(|a| a.id != app_id);
-        let in_community = self.base_catalog.apps.iter().any(|a| a.id == app_id)
-            || self
-                .remote_catalog
-                .as_ref()
-                .is_some_and(|c| c.apps.iter().any(|a| a.id == app_id));
-        if in_community && !self.config.hidden_app_ids.iter().any(|id| id == app_id) {
-            self.config.hidden_app_ids.push(app_id.to_string());
+        let was_installed = self.state.installed.contains_key(app_id);
+        if was_installed && self.state_load_failed {
+            self.set_toast(storage::STATE_WRITE_BLOCKED_MSG, true);
+            return;
         }
+        let app_name = self.app_name(app_id);
+        let prev_custom = self.config.custom_apps.clone();
+        let prev_installed = self.state.installed.get(app_id).cloned();
+
+        catalog::remove_personal_app(&mut self.config, app_id);
         if let Err(err) = self.persist_config() {
             self.config.custom_apps = prev_custom;
+            self.set_toast(err, true);
+            return;
+        }
+        if was_installed {
+            self.state.installed.remove(app_id);
+            if let Err(err) = self.persist_state() {
+                if let Some(inst) = prev_installed {
+                    self.state.installed.insert(app_id.to_string(), inst);
+                }
+                self.config.custom_apps = prev_custom;
+                let _ = self.persist_config();
+                self.set_toast(err, true);
+                return;
+            }
+            self.spawn_disk_usage_refresh();
+        }
+        if matches!(
+            &self.modal,
+            ModalState::Details(id) | ModalState::ConfirmRemovePersonal(id) if id == app_id
+        ) {
+            self.modal = ModalState::None;
+        }
+        self.rebuild_merged_apps();
+        self.set_toast(format!("Removed {app_name} from My Apps"), false);
+    }
+
+    pub fn uninstall_and_remove_personal_app(&mut self, app_id: &str) {
+        if self.config_load_failed {
+            self.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+            return;
+        }
+        if self.state_load_failed {
+            self.set_toast(storage::STATE_WRITE_BLOCKED_MSG, true);
+            return;
+        }
+        if self.active_jobs.contains_key(app_id) {
+            self.set_toast(
+                "Cannot remove an app while an operation is in progress",
+                true,
+            );
+            return;
+        }
+        if !self.state.installed.contains_key(app_id) {
+            self.remove_personal_app_only(app_id);
+            return;
+        }
+        self.pending_remove_after_uninstall
+            .insert(app_id.to_string());
+        self.start_uninstall(app_id);
+    }
+
+    pub fn hide_community_app(&mut self, app_id: &str) {
+        if self.config_load_failed {
+            self.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+            return;
+        }
+        if self.active_jobs.contains_key(app_id) {
+            self.set_toast("Cannot hide an app while an operation is in progress", true);
+            return;
+        }
+        if self.state.installed.contains_key(app_id) {
+            self.set_toast("Uninstall this app before hiding it", true);
+            return;
+        }
+        let app_name = self.app_name(app_id);
+        let prev_hidden = self.config.hidden_app_ids.clone();
+        if !catalog::hide_community_app(&mut self.config, app_id) {
+            return;
+        }
+        if let Err(err) = self.persist_config() {
+            self.config.hidden_app_ids = prev_hidden;
+            self.set_toast(err, true);
+            return;
+        }
+        if matches!(&self.modal, ModalState::Details(id) if id == app_id) {
+            self.modal = ModalState::None;
+        }
+        self.rebuild_merged_apps();
+        self.set_toast(
+            format!("Hid {app_name} — restore anytime in Settings"),
+            false,
+        );
+    }
+
+    pub fn restore_community_app(&mut self, app_id: &str) {
+        if self.config_load_failed {
+            self.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+            return;
+        }
+        let prev_hidden = self.config.hidden_app_ids.clone();
+        if !catalog::restore_community_app(&mut self.config, app_id) {
+            return;
+        }
+        if let Err(err) = self.persist_config() {
             self.config.hidden_app_ids = prev_hidden;
             self.set_toast(err, true);
             return;
         }
         self.rebuild_merged_apps();
-        self.set_toast("Removed from Shelf", false);
+        let name = self.app_name(app_id);
+        self.spawn_icon_fetches();
+        self.set_toast(format!("Restored {name}"), false);
+    }
+
+    pub fn restore_all_community_apps(&mut self) {
+        if self.config_load_failed {
+            self.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+            return;
+        }
+        let prev_hidden = self.config.hidden_app_ids.clone();
+        let count = catalog::restore_all_community_apps(&mut self.config);
+        if count == 0 {
+            return;
+        }
+        if let Err(err) = self.persist_config() {
+            self.config.hidden_app_ids = prev_hidden;
+            self.set_toast(err, true);
+            return;
+        }
+        self.rebuild_merged_apps();
+        self.spawn_icon_fetches();
+        let noun = if count == 1 { "app" } else { "apps" };
+        self.set_toast(format!("Restored {count} community {noun}"), false);
+    }
+
+    pub fn submit_community_edit(&mut self, app_id: &str) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id) else {
+            return;
+        };
+        match catalog::build_community_issue_url(app, CommunitySubmissionKind::EditApp)
+            .and_then(|url| platform::open_url(&url))
+        {
+            Ok(()) => self.set_toast(
+                "Opened Community edit form on GitHub — maintainer review required",
+                false,
+            ),
+            Err(err) => self.set_toast(err, true),
+        }
+    }
+
+    pub fn trigger_add_modal_probe(&mut self, cx: &mut Context<Self>) {
+        let repo_input = match &self.modal {
+            ModalState::AddApp(d) => {
+                if d.probing {
+                    return;
+                }
+                d.repo_input.clone()
+            }
+            _ => return,
+        };
+        let repo_val = repo_input.read(cx).value().to_string();
+        if let ModalState::AddApp(d) = &mut self.modal {
+            d.probing = true;
+            d.probe_error = None;
+        }
+        let token = self.config.github_token.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = github::probe_repo(&repo_val, token.as_deref());
+            let _ = tx.send(WorkerEvent::RepoProbed(Box::new(res)));
+        });
+        cx.notify();
     }
 
     pub fn start_check_shelf_update(&self) {
@@ -1250,38 +1498,185 @@ impl ShelfApp {
         });
     }
 
-    pub fn open_add_app_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_add_edit_modal(
+        &mut self,
+        existing: Option<CatalogApp>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.open_menu_app = None;
+        let is_edit = existing.is_some();
+        let (
+            editing_app_id,
+            repo_val,
+            name_val,
+            tag_val,
+            cat_val,
+            icon_val,
+            asset_val,
+            exe_val,
+            install_kind,
+            accent,
+            show_advanced,
+            probed_release,
+            probed_meta,
+        ) = if let Some(app) = existing {
+            let AppSource::GithubRelease {
+                repo,
+                asset_patterns,
+                executable,
+                install_kind,
+                ..
+            } = &app.source;
+            let assets = asset_patterns.join(", ");
+            let exe = executable.clone().unwrap_or_default();
+            let adv = !assets.is_empty() || !exe.is_empty() || *install_kind != InstallKind::Auto;
+            let rel = self.release_cache.entries.get(&app.id).cloned();
+            let meta = self.repo_cache.entries.get(&app.id).cloned();
+            (
+                Some(app.id),
+                repo.clone(),
+                app.name,
+                app.tagline,
+                app.category,
+                app.icon_url.unwrap_or_default(),
+                assets,
+                exe,
+                *install_kind,
+                app.accent,
+                adv,
+                rel,
+                meta,
+            )
+        } else {
+            (
+                None,
+                String::new(),
+                String::new(),
+                String::new(),
+                "Utilities".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                InstallKind::Auto,
+                "#58A6FF".into(),
+                false,
+                None,
+                None,
+            )
+        };
+
         let repo_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("owner/repo or GitHub URL")
+            InputState::new(window, cx)
+                .default_value(repo_val)
+                .placeholder("owner/repo or GitHub URL")
         });
-        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("App name"));
-        let tagline_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Short description"));
+        cx.subscribe_in(&repo_input, window, |this, inp, event, _, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                this.trigger_add_modal_probe(cx);
+            }
+            InputEvent::Change => {
+                let raw = inp.read(cx).value().to_string();
+                let mut changed = false;
+                if let ModalState::AddApp(d) = &mut this.modal
+                    && d.editing_app_id.is_none()
+                    && let Some(probed) = &d.probed_app
+                {
+                    let same_repo = normalize_repo_slug(&raw)
+                        .is_ok_and(|slug| slug.eq_ignore_ascii_case(probed.source.repo()));
+                    if !same_repo {
+                        d.probed_app = None;
+                        d.probed_release = None;
+                        d.probed_meta = None;
+                        d.probe_error = None;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            }
+            _ => {}
+        })
+        .detach();
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(name_val)
+                .placeholder("App name")
+        });
+        let tagline_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(tag_val)
+                .placeholder("Short description")
+        });
         let category_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value("Utilities")
+                .default_value(cat_val)
                 .placeholder("Category")
         });
         let icon_url_input = cx.new(|cx| {
             InputState::new(window, cx)
+                .default_value(icon_val)
                 .placeholder("Auto-detected from repo or paste PNG/ICO URL")
         });
-        repo_input.update(cx, |s, cx| s.focus(window, cx));
+        let asset_pattern_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(asset_val)
+                .placeholder("e.g. *win*x64*.zip")
+        });
+        let executable_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(exe_val)
+                .placeholder("e.g. app.exe")
+        });
+        if is_edit {
+            name_input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            repo_input.update(cx, |s, cx| s.focus(window, cx));
+        }
 
         self.modal = ModalState::AddApp(Box::new(AddAppDraft {
+            editing_app_id,
             repo_input,
             name_input,
             tagline_input,
             category_input,
             icon_url_input,
-            accent: "#58A6FF".into(),
+            asset_pattern_input,
+            executable_input,
+            install_kind,
+            show_advanced,
+            accent,
             probing: false,
             probe_error: None,
             probed_app: None,
-            probed_release: None,
-            probed_meta: None,
+            probed_release,
+            probed_meta,
+            last_auto_name: String::new(),
+            last_auto_tagline: String::new(),
+            last_auto_icon: String::new(),
         }));
+    }
+
+    pub fn open_add_app_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_add_edit_modal(None, window, cx);
+    }
+
+    pub fn open_edit_app_modal(
+        &mut self,
+        app_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = self
+            .config
+            .custom_apps
+            .iter()
+            .find(|a| a.id == app_id)
+            .cloned()
+        {
+            self.open_add_edit_modal(Some(existing), window, cx);
+        }
     }
 
     pub fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1520,7 +1915,10 @@ impl ShelfApp {
             let a = &self.apps[ia];
             let b = &self.apps[ib];
             match self.sort_by {
-                SortBy::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+                SortBy::Name => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
                 SortBy::Category => a
                     .category
                     .cmp(&b.category)
@@ -1534,7 +1932,9 @@ impl ShelfApp {
                         AppStatus::InstalledUpToDate(_) => 1,
                         AppStatus::NotInstalled => 2,
                     };
-                    rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.name.cmp(&b.name))
+                    rank(&a.id)
+                        .cmp(&rank(&b.id))
+                        .then_with(|| a.name.cmp(&b.name))
                 }
             }
         });
@@ -1573,7 +1973,11 @@ impl ShelfApp {
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let updates = self.update_count();
         let is_max = window.is_maximized();
-        let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
 
         div()
             .id("shelf-titlebar")
@@ -1794,13 +2198,7 @@ impl ShelfApp {
                             }))
                             .child(svg_icon("settings", 14., c(TEXT_SECONDARY))),
                     )
-                    .child(
-                        div()
-                            .w(px(1.))
-                            .h(px(20.))
-                            .mx(px(4.))
-                            .bg(hairline_default()),
-                    )
+                    .child(div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(hairline_default()))
                     .child(
                         div()
                             .flex()
@@ -1877,12 +2275,7 @@ impl ShelfApp {
                         .flex_row()
                         .items_center()
                         .gap(px(4.))
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded(px(99.))
-                                .bg(c(ACCENT_STEEL)),
-                        )
+                        .child(div().size(px(6.)).rounded(px(99.)).bg(c(ACCENT_STEEL)))
                         .child(
                             div()
                                 .font_family(FONT_MONO)
@@ -2200,18 +2593,16 @@ impl ShelfApp {
             .rounded(px(6.))
             .relative()
             .when(active, |s| {
-                s.bg(c(BG_RAISED))
-                    .shadow(top_highlight_shadow())
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(px(suite_tokens::ink_tab::INSET))
-                            .right(px(suite_tokens::ink_tab::INSET))
-                            .h(px(suite_tokens::ink_tab::THICKNESS))
-                            .rounded(px(suite_tokens::ink_tab::RADIUS))
-                            .bg(rgb(active_palette().accent)),
-                    )
+                s.bg(c(BG_RAISED)).shadow(top_highlight_shadow()).child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(suite_tokens::ink_tab::INSET))
+                        .right(px(suite_tokens::ink_tab::INSET))
+                        .h(px(suite_tokens::ink_tab::THICKNESS))
+                        .rounded(px(suite_tokens::ink_tab::RADIUS))
+                        .bg(rgb(active_palette().accent)),
+                )
             })
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
@@ -2241,6 +2632,14 @@ impl ShelfApp {
         };
 
         if indices.is_empty() {
+            let has_hidden_community = self.source_filter == SourceFilter::Community
+                && !catalog::hidden_community_apps(
+                    &self.base_catalog,
+                    self.remote_catalog.as_ref(),
+                    &self.config.custom_apps,
+                    &self.config.hidden_app_ids,
+                )
+                .is_empty();
             return div()
                 .flex_1()
                 .flex()
@@ -2262,6 +2661,8 @@ impl ShelfApp {
                             && self.config.custom_apps.is_empty()
                         {
                             "No personal apps yet"
+                        } else if has_hidden_community {
+                            "No visible community apps"
                         } else {
                             "No matching tools"
                         }),
@@ -2277,6 +2678,8 @@ impl ShelfApp {
                             && self.config.custom_apps.is_empty()
                         {
                             "Click Add app to track any GitHub repository locally"
+                        } else if has_hidden_community {
+                            "Restore hidden apps in Settings"
                         } else {
                             "Clear the search filter or add a repository"
                         }),
@@ -2466,7 +2869,13 @@ impl ShelfApp {
             .flex_row()
             .items_center()
             .gap(px(10.))
-            .child(div().size(px(6.)).rounded(px(99.)).bg(dot_col).flex_shrink_0())
+            .child(
+                div()
+                    .size(px(6.))
+                    .rounded(px(99.))
+                    .bg(dot_col)
+                    .flex_shrink_0(),
+            )
             .child(
                 div()
                     .flex_1()
@@ -2527,12 +2936,15 @@ impl Render for ShelfApp {
             .font_family(FONT_UI)
             .bg(c(BG_PAGE))
             .text_color(c(TEXT_PRIMARY))
-            .on_mouse_down(MouseButton::Left, cx.listener(|app, _, _, cx| {
-                if app.open_menu_app.is_some() {
-                    app.open_menu_app = None;
-                    cx.notify();
-                }
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    if app.open_menu_app.is_some() {
+                        app.open_menu_app = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_titlebar(window, cx))
             .child(
                 div()
