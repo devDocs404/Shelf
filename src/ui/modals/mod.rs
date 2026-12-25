@@ -1,30 +1,43 @@
 mod add_app;
 mod details;
+mod help;
 mod settings;
+mod takedown;
+
+pub use help::EXAMPLE_SHELF_MANIFEST_JSON;
 
 use super::{
     app::{ModalState, ShelfApp},
     theme::{
-        ACCENT_STEEL, BG_CARD, BG_DEEPEST, BG_RAISED, BG_RAISED_ACTIVE, BG_RAISED_HOVER, FONT_MONO,
-        PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER, PRIMARY_BTN_TEXT, SEMANTIC_NEGATIVE,
-        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, c_alpha, floating_shadow, hairline_default,
-        hairline_hover, keycap, overlay_backdrop, svg_icon, top_highlight_shadow,
+        BG_CANVAS, BG_SURFACE_SOFT, BG_SURFACE_STRONG, FONT_MONO, INK_BTN_BG, ON_PRIMARY, PRIMARY,
+        PRIMARY_ACTIVE, PRIMARY_DISABLED, RADIUS_FULL, RADIUS_LG, RADIUS_SM, SEMANTIC_NEGATIVE,
+        SEMANTIC_NEGATIVE_HOVER, TEXT_INK, TEXT_MUTED, c, elevation_shadow, hairline_default,
+        hairline_soft, overlay_backdrop, svg_icon,
     },
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Input, InputState};
+use gpui_component::{
+    input::{Input, InputState},
+    tooltip::Tooltip,
+};
 use shelf::core::model::format_bytes;
 
 pub fn render_modal(
     app: &ShelfApp,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<ShelfApp>,
 ) -> Option<AnyElement> {
     match &app.modal {
         ModalState::None => None,
         ModalState::Details(id) => Some(details::render_details_drawer(app, id, cx)),
-        ModalState::AddApp(draft) => Some(add_app::render_add_app_modal(draft, cx)),
-        ModalState::Settings(draft) => Some(settings::render_settings_modal(app, draft, cx)),
+        ModalState::AddApp(draft) => Some(add_app::render_add_app_modal(app, draft, window, cx)),
+        ModalState::Settings(draft) => {
+            Some(settings::render_settings_modal(app, draft, window, cx))
+        }
+        ModalState::Help(state) => Some(help::render_help_modal(app, *state, cx)),
+        ModalState::Takedown(draft) => {
+            Some(takedown::render_takedown_modal(app, draft, window, cx))
+        }
         ModalState::ConfirmUninstall(id) => Some(render_confirm_uninstall_modal(app, id, cx)),
         ModalState::ConfirmRemovePersonal(id) => {
             Some(render_confirm_remove_personal_modal(app, id, cx))
@@ -65,11 +78,11 @@ fn render_confirm_remove_personal_modal(
         .w(px(460.))
         .max_w_full()
         .p(px(24.))
-        .rounded(px(16.))
-        .bg(c(BG_CARD))
+        .rounded(px(RADIUS_LG))
+        .bg(c(BG_CANVAS))
         .border_1()
         .border_color(hairline_default())
-        .shadow(floating_shadow())
+        .shadow(elevation_shadow())
         .flex()
         .flex_col()
         .gap(px(16.))
@@ -81,18 +94,19 @@ fn render_confirm_remove_personal_modal(
         ))
         .child(
             div()
-                .text_size(px(13.))
-                .text_color(c(TEXT_SECONDARY))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(c(TEXT_MUTED))
                 .child(body_text),
         )
         .when(!path_text.is_empty(), |el| {
             el.child(
                 div()
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(c(BG_DEEPEST))
+                    .p(px(12.))
+                    .rounded(px(RADIUS_SM))
+                    .bg(c(BG_SURFACE_SOFT))
                     .border_1()
-                    .border_color(hairline_default())
+                    .border_color(hairline_soft())
                     .font_family(FONT_MONO)
                     .text_size(px(12.))
                     .text_color(c(TEXT_MUTED))
@@ -101,6 +115,7 @@ fn render_confirm_remove_personal_modal(
         })
         .child(
             div()
+                .pt(px(4.))
                 .flex()
                 .flex_row()
                 .justify_end()
@@ -108,17 +123,19 @@ fn render_confirm_remove_personal_modal(
                 .child(secondary_btn(
                     "remove-personal-cancel",
                     "Cancel",
-                    cx.listener(|s, _, _, cx| {
+                    cx.listener(|s, _, window, cx| {
                         s.modal = ModalState::None;
+                        window.focus(&s.focus_handle);
                         cx.notify();
                     }),
                 ))
                 .when(is_installed, |el| {
                     el.child(secondary_btn(
                         "remove-personal-list-only",
-                        "Remove from list only",
-                        cx.listener(move |s, _, _, cx| {
+                        "Remove from list",
+                        cx.listener(move |s, _, window, cx| {
                             s.modal = ModalState::None;
+                            window.focus(&s.focus_handle);
                             s.remove_personal_app_only(&id_remove_only);
                             cx.notify();
                         }),
@@ -126,8 +143,9 @@ fn render_confirm_remove_personal_modal(
                     .child(danger_btn(
                         "remove-personal-uninstall",
                         "Uninstall & remove",
-                        cx.listener(move |s, _, _, cx| {
+                        cx.listener(move |s, _, window, cx| {
                             s.modal = ModalState::None;
+                            window.focus(&s.focus_handle);
                             s.uninstall_and_remove_personal_app(&id_uninstall_remove);
                             cx.notify();
                         }),
@@ -137,9 +155,10 @@ fn render_confirm_remove_personal_modal(
                     let id_rm = app_id.to_string();
                     el.child(danger_btn(
                         "remove-personal-confirm",
-                        "Remove from My Apps",
-                        cx.listener(move |s, _, _, cx| {
+                        "Remove",
+                        cx.listener(move |s, _, window, cx| {
                             s.modal = ModalState::None;
+                            window.focus(&s.focus_handle);
                             s.remove_personal_app_only(&id_rm);
                             cx.notify();
                         }),
@@ -170,14 +189,14 @@ fn render_confirm_uninstall_modal(
 
     let dialog = div()
         .id("uninstall-dialog")
-        .w(px(420.))
+        .w(px(440.))
         .max_w_full()
         .p(px(24.))
-        .rounded(px(16.))
-        .bg(c(BG_CARD))
+        .rounded(px(RADIUS_LG))
+        .bg(c(BG_CANVAS))
         .border_1()
         .border_color(hairline_default())
-        .shadow(floating_shadow())
+        .shadow(elevation_shadow())
         .flex()
         .flex_col()
         .gap(px(16.))
@@ -189,20 +208,21 @@ fn render_confirm_uninstall_modal(
         ))
         .child(
             div()
-                .text_size(px(13.))
-                .text_color(c(TEXT_SECONDARY))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(c(TEXT_MUTED))
                 .child(format!(
-                    "Remove {name}{size_text} and its Shelf shortcuts from this device"
+                    "Remove {name}{size_text} and its Shelf shortcuts from this device."
                 )),
         )
         .when(!path_text.is_empty(), |el| {
             el.child(
                 div()
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(c(BG_DEEPEST))
+                    .p(px(12.))
+                    .rounded(px(RADIUS_SM))
+                    .bg(c(BG_SURFACE_SOFT))
                     .border_1()
-                    .border_color(hairline_default())
+                    .border_color(hairline_soft())
                     .font_family(FONT_MONO)
                     .text_size(px(12.))
                     .text_color(c(TEXT_MUTED))
@@ -211,6 +231,7 @@ fn render_confirm_uninstall_modal(
         })
         .child(
             div()
+                .pt(px(4.))
                 .flex()
                 .flex_row()
                 .justify_end()
@@ -218,16 +239,18 @@ fn render_confirm_uninstall_modal(
                 .child(secondary_btn(
                     "uninst-cancel",
                     "Cancel",
-                    cx.listener(|s, _, _, cx| {
+                    cx.listener(|s, _, window, cx| {
                         s.modal = ModalState::None;
+                        window.focus(&s.focus_handle);
                         cx.notify();
                     }),
                 ))
                 .child(danger_btn(
                     "uninst-confirm",
                     "Uninstall",
-                    cx.listener(move |s, _, _, cx| {
+                    cx.listener(move |s, _, window, cx| {
                         s.modal = ModalState::None;
+                        window.focus(&s.focus_handle);
                         s.start_uninstall(&id_confirm);
                         cx.notify();
                     }),
@@ -247,14 +270,15 @@ pub(super) fn wrap_centered_modal<E: IntoElement + Styled + 'static>(
         .absolute()
         .inset_0()
         .bg(overlay_backdrop())
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
         .p(px(24.))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|s, _, _, cx| {
-                s.modal = ModalState::None;
+            cx.listener(|s, _, window, cx| {
+                s.close_modal(window, cx);
                 cx.notify();
             }),
         )
@@ -265,6 +289,7 @@ pub(super) fn wrap_centered_modal<E: IntoElement + Styled + 'static>(
 pub(super) fn helper_caption(text: &'static str) -> impl IntoElement {
     div()
         .text_size(px(12.))
+        .line_height(px(18.))
         .text_color(c(TEXT_MUTED))
         .child(text)
 }
@@ -278,6 +303,7 @@ pub(super) fn toggle_row_with_hint(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .py(px(4.))
         .flex()
         .flex_row()
         .items_center()
@@ -287,18 +313,21 @@ pub(super) fn toggle_row_with_hint(
         .on_click(on_click)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .text_color(c(TEXT_PRIMARY))
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(TEXT_INK))
                         .child(label),
                 )
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(13.))
                         .text_color(c(TEXT_MUTED))
                         .child(hint),
                 ),
@@ -306,30 +335,26 @@ pub(super) fn toggle_row_with_hint(
         .child(
             div()
                 .flex_shrink_0()
-                .w(px(36.))
-                .h(px(20.))
-                .p(px(2.))
-                .rounded(px(99.))
+                .w(px(44.))
+                .h(px(24.))
+                .p(px(3.))
+                .rounded(px(RADIUS_FULL))
                 .bg(if checked {
-                    c_alpha(ACCENT_STEEL, 0.35)
-                } else {
-                    c(BG_RAISED)
-                })
-                .border_1()
-                .border_color(if checked {
-                    c(ACCENT_STEEL)
+                    c(INK_BTN_BG)
                 } else {
                     hairline_default()
                 })
                 .flex()
                 .flex_row()
+                .items_center()
                 .justify_end()
                 .when(!checked, |el| el.justify_start())
-                .child(div().size(px(14.)).rounded(px(99.)).bg(if checked {
-                    c(ACCENT_STEEL)
-                } else {
-                    c(TEXT_MUTED)
-                })),
+                .child(
+                    div()
+                        .size(px(18.))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(c(BG_CANVAS)),
+                ),
         )
 }
 
@@ -343,63 +368,54 @@ pub(super) fn modal_header(
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(12.))
         .child(
             div()
-                .text_size(px(16.))
+                .text_size(px(20.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(TEXT_PRIMARY))
+                .text_color(c(TEXT_INK))
                 .child(title.into()),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .child(keycap("Esc"))
-                .child(close_modal_btn(close_id, cx)),
-        )
+        .child(close_modal_btn(close_id, cx))
 }
 
 pub(super) fn close_modal_btn(id: &'static str, cx: &mut Context<ShelfApp>) -> impl IntoElement {
     div()
         .id(id)
         .size(px(32.))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.))
-        .bg(c(BG_RAISED))
-        .border_1()
-        .border_color(hairline_default())
-        .hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
-        .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
+        .rounded(px(RADIUS_FULL))
+        .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
         .cursor_pointer()
-        .on_click(cx.listener(|s, _, _, cx| {
-            s.modal = ModalState::None;
+        .tooltip(|w, cx| Tooltip::new("Close (Esc)").build(w, cx))
+        .on_click(cx.listener(|s, _, window, cx| {
+            s.close_modal(window, cx);
             cx.notify();
         }))
-        .child(svg_icon("x", 14., c(TEXT_SECONDARY)))
+        .child(svg_icon("x", 16., c(TEXT_INK)))
 }
 
 pub(super) fn field_label(label: &'static str) -> impl IntoElement {
     div()
-        .text_size(px(12.))
+        .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(c(TEXT_SECONDARY))
+        .text_color(c(TEXT_INK))
         .child(label)
 }
 
-pub(super) fn input_box(state: &Entity<InputState>) -> Div {
+pub(super) fn input_box(state: &Entity<InputState>, focused: bool) -> Div {
     div()
-        .h(px(36.))
-        .px(px(12.))
+        .h(px(44.))
+        .px(px(14.))
         .flex()
         .items_center()
-        .rounded(px(8.))
-        .bg(c(BG_RAISED))
-        .border_1()
-        .border_color(hairline_default())
+        .rounded(px(RADIUS_SM))
+        .bg(c(BG_CANVAS))
+        .when(focused, |s| s.border_2().border_color(c(TEXT_INK)))
+        .when(!focused, |s| s.border_1().border_color(hairline_default()))
         .child(
             div().w_full().min_w_0().child(
                 Input::new(state)
@@ -442,22 +458,25 @@ pub(super) fn primary_btn_stateful(
 ) -> impl IntoElement {
     let base = div()
         .id(id)
-        .h(px(36.))
-        .px(px(16.))
-        .rounded(px(8.))
-        .bg(c(PRIMARY_BTN_BG))
+        .h(px(40.))
+        .px(px(20.))
+        .rounded(px(RADIUS_SM))
+        .bg(if disabled {
+            c(PRIMARY_DISABLED)
+        } else {
+            c(PRIMARY)
+        })
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(13.))
+        .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(c(PRIMARY_BTN_TEXT))
+        .text_color(c(ON_PRIMARY))
         .child(label);
     if disabled {
-        base.opacity(0.45).cursor_default()
+        base.cursor_default()
     } else {
-        base.hover(|s| s.bg(c(PRIMARY_BTN_HOVER)))
-            .active(|s| s.bg(c(PRIMARY_BTN_ACTIVE)))
+        base.hover(|s| s.bg(c(PRIMARY_ACTIVE)))
             .cursor_pointer()
             .on_click(on_click)
     }
@@ -479,25 +498,23 @@ pub(super) fn secondary_btn_stateful(
 ) -> impl IntoElement {
     let base = div()
         .id(id)
-        .h(px(36.))
-        .px(px(16.))
-        .rounded(px(8.))
-        .bg(c(BG_RAISED))
+        .h(px(40.))
+        .px(px(18.))
+        .rounded(px(RADIUS_SM))
+        .bg(c(BG_CANVAS))
         .border_1()
         .border_color(hairline_default())
-        .shadow(top_highlight_shadow())
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(13.))
+        .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(c(TEXT_PRIMARY))
+        .text_color(c(TEXT_INK))
         .child(label);
     if disabled {
         base.opacity(0.45).cursor_default()
     } else {
-        base.hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
-            .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
+        base.hover(|s| s.bg(c(BG_SURFACE_SOFT)).border_color(c(TEXT_INK)))
             .cursor_pointer()
             .on_click(on_click)
     }
@@ -510,21 +527,18 @@ pub(super) fn danger_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .h(px(36.))
-        .px(px(16.))
-        .rounded(px(8.))
-        .bg(c_alpha(SEMANTIC_NEGATIVE, 0.14))
-        .border_1()
-        .border_color(c_alpha(SEMANTIC_NEGATIVE, 0.40))
-        .hover(|s| s.bg(c_alpha(SEMANTIC_NEGATIVE, 0.24)))
-        .active(|s| s.bg(c_alpha(SEMANTIC_NEGATIVE, 0.18)))
+        .h(px(40.))
+        .px(px(20.))
+        .rounded(px(RADIUS_SM))
+        .bg(c(SEMANTIC_NEGATIVE))
+        .hover(|s| s.bg(c(SEMANTIC_NEGATIVE_HOVER)))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(13.))
+        .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(c(SEMANTIC_NEGATIVE))
+        .text_color(c(ON_PRIMARY))
         .on_click(on_click)
         .child(label)
 }

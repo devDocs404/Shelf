@@ -1,0 +1,61 @@
+name: Community App Takedown Request
+description: Request removal of an existing app from Shelf's public Community catalog.
+title: "[Takedown]: "
+labels: ["community-catalog", "takedown"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form requests removing an app from the **shared Community catalog** (not just your local device).
+        To simply hide a Community app on your own machine, use **Hide app** inside Shelf.
+
+        **Ownership verification:** For publisher withdrawals, open this issue from the repository owner/maintainer GitHub account (or link a verification commit/issue on the upstream repo).
+        Approved takedowns move the entry to `removed_apps[]` in `catalog/community.json`. Existing users keep visibility to uninstall or convert delisted apps to Personal Apps; security removals disable updates and flag the app.
+
+  - type: input
+    id: app_id
+    attributes:
+      label: Catalog app ID
+      description: Lowercase ID from `catalog/community.json`.
+      placeholder: my-app
+    validations:
+      required: true
+
+  - type: input
+    id: repo
+    attributes:
+      label: GitHub repository
+      description: Public `owner/repo` slug of the listing.
+      placeholder: owner/my-app
+    validations:
+      required: true
+
+  - type: dropdown
+    id: requester_role
+    attributes:
+      label: Requester role
+      options:
+        - Publisher / Repository owner
+        - Community member
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reason
+    attributes:
+      label: Reason for takedown
+      options:
+        - Publisher withdrawal
+        - Security / Malware
+        - Unmaintained / Broken
+        - Copyright / License
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Supporting details
+      description: Explain the issue and include links (security advisory, license notice, or upstream withdrawal confirmation).
+    validations:
+      required: true

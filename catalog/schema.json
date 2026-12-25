@@ -17,7 +17,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "name", "tagline", "author", "category", "accent", "source"],
+        "required": ["id", "name", "tagline", "author", "category", "accent", "icon_url", "source"],
         "additionalProperties": false,
         "properties": {
           "id": {
@@ -27,10 +27,6 @@
           "name": {
             "type": "string",
             "minLength": 1
-          },
-          "accent_split": {
-            "type": ["integer", "null"],
-            "minimum": 0
           },
           "tagline": {
             "type": "string",
@@ -49,17 +45,19 @@
             "pattern": "^#[0-9A-Fa-f]{6}$"
           },
           "icon_url": {
-            "type": ["string", "null"]
+            "type": "string",
+            "pattern": "^https://.+"
           },
           "homepage": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "pattern": "^https://.+"
           },
           "user_added": {
             "type": "boolean"
           },
           "source": {
             "type": "object",
-            "required": ["type", "repo"],
+            "required": ["type", "repo", "asset_patterns", "executable", "install_kind"],
             "additionalProperties": false,
             "properties": {
               "type": {
@@ -72,7 +70,8 @@
               },
               "asset_patterns": {
                 "type": "array",
-                "items": { "type": "string" }
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
               },
               "exclude_patterns": {
                 "type": "array",
@@ -83,17 +82,44 @@
                 "items": { "type": "string" }
               },
               "executable": {
-                "type": ["string", "null"]
+                "type": "string",
+                "minLength": 1
               },
               "install_kind": {
                 "type": "string",
-                "enum": ["auto", "portable_exe", "portable_zip", "nsis_installer", "msi_installer"]
+                "enum": ["nsis_installer", "msi_installer"]
               },
               "silent_args": {
                 "type": ["array", "null"],
                 "items": { "type": "string" }
               }
             }
+          }
+        }
+      }
+    },
+    "removed_apps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "removed_at", "reason", "severity"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]+$"
+          },
+          "removed_at": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["delisted", "security"]
           }
         }
       }

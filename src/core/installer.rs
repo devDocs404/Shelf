@@ -158,6 +158,10 @@ pub fn install_staged_artifact(
                 sha256: Some(computed_sha.to_string()),
                 shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
                 installed_at_unix: unix_now(),
+                name: Some(app.name.clone()),
+                author: Some(app.author.clone()),
+                repo: Some(app.source.repo().to_string()),
+                was_community: !app.user_added,
             }
         }
         InstallKind::PortableZip => {
@@ -194,6 +198,10 @@ pub fn install_staged_artifact(
                 sha256: Some(computed_sha.to_string()),
                 shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
                 installed_at_unix: unix_now(),
+                name: Some(app.name.clone()),
+                author: Some(app.author.clone()),
+                repo: Some(app.source.repo().to_string()),
+                was_community: !app.user_added,
             }
         }
         InstallKind::NsisInstaller | InstallKind::MsiInstaller | InstallKind::Auto => {
@@ -354,6 +362,10 @@ fn run_native_installer(
         sha256: Some(computed_sha.to_string()),
         shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
         installed_at_unix: unix_now(),
+        name: Some(app.name.clone()),
+        author: Some(app.author.clone()),
+        repo: Some(app.source.repo().to_string()),
+        was_community: !app.user_added,
     })
 }
 
@@ -1417,6 +1429,10 @@ mod tests {
             sha256: None,
             shortcuts: vec![shortcut.clone()],
             installed_at_unix: 0,
+            name: Some("Native".into()),
+            author: Some("me".into()),
+            repo: Some("me/native".into()),
+            was_community: false,
         };
         assert!(uninstall_app("Native", &native, |_| {}).is_err());
         assert!(marker.exists());

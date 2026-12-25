@@ -1,17 +1,24 @@
 use super::{
-    danger_btn, field_label, helper_caption, input_box, modal_header, primary_btn, secondary_btn,
+    close_modal_btn, field_label, helper_caption, input_box, primary_btn, secondary_btn,
     toggle_row_with_hint, wrap_centered_modal,
 };
 use crate::ui::{
-    app::{ModalState, SettingsDraft, ShelfApp},
+    app::{ModalState, SettingsDraft, SettingsSection, ShelfApp},
     theme::{
-        BG_CARD, BG_DEEPEST, BG_RAISED, FONT_MONO, SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE,
-        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, c, floating_shadow, hairline_default,
-        hairline_hover, svg_icon,
+        BG_CANVAS, BG_SURFACE_SOFT, FONT_MONO, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+        SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow,
+        hairline_default, hairline_soft, svg_icon,
     },
 };
 use gpui::{prelude::*, *};
-use shelf::{core::storage, platform};
+use gpui_component::tooltip::Tooltip;
+use shelf::{
+    core::{
+        model::{ThemeMode, format_bytes},
+        self_update, storage,
+    },
+    platform,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,14 +71,38 @@ fn normalize_settings_inputs(
 pub(super) fn render_settings_modal(
     app_state: &ShelfApp,
     draft: &SettingsDraft,
+    window: &mut Window,
     cx: &mut Context<ShelfApp>,
 ) -> AnyElement {
+    let section = draft.active_section;
+    let theme_mode = draft.theme_mode;
     let enable_community = draft.enable_community_apps;
     let check_startup = draft.check_on_startup;
     let create_shortcuts = draft.create_shortcuts;
-    let show_advanced = draft.show_advanced;
     let token_configured = draft.token_configured;
     let clear_token_requested = draft.clear_token_requested;
+    let editing_token = draft.editing_token;
+
+    let apps_dir_focused = draft
+        .apps_dir_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
+    let token_focused = draft
+        .token_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
+    let catalog_url_focused = draft
+        .catalog_url_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
+    let self_repo_focused = draft
+        .self_repo_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
 
     let community_count = app_state.apps.iter().filter(|a| !a.user_added).count();
     let my_apps_count = app_state.config.custom_apps.len();
@@ -85,149 +116,401 @@ pub(super) fn render_settings_modal(
     let catalog_status = if !enable_community {
         "Community apps disabled".to_string()
     } else if app_state.syncing_catalog {
-        "Syncing Community catalog".to_string()
+        "Syncing catalog...".to_string()
     } else if app_state.remote_catalog.is_some() {
-        format!("{community_count} community apps · synced")
+        format!("{community_count} community · synced · {my_apps_count} personal")
     } else {
-        format!("{community_count} community apps · built-in catalog")
+        format!("{community_count} community · built-in · {my_apps_count} personal")
     };
 
-    let token_status_text = if clear_token_requested {
-        ("Will remove saved token on save", c(SEMANTIC_NEGATIVE))
+    let (token_status_label, token_status_color) = if clear_token_requested {
+        ("Will revoke on save", c(SEMANTIC_NEGATIVE))
     } else if token_configured {
-        ("Encrypted with Windows DPAPI", c(SEMANTIC_POSITIVE))
+        ("Connected", c(SEMANTIC_POSITIVE))
     } else {
         ("Not set", c(TEXT_MUTED))
     };
 
-    let dialog = div()
-        .id("settings-dialog")
-        .w(px(560.))
-        .max_w_full()
-        .max_h(px(680.))
-        .p(px(24.))
-        .rounded(px(16.))
-        .bg(c(BG_CARD))
-        .border_1()
-        .border_color(hairline_default())
-        .shadow(floating_shadow())
-        .flex()
-        .flex_col()
-        .gap(px(16.))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(modal_header("Settings", "close-settings", cx))
-        .child(
-            div()
-                .id("settings-scroll-body")
-                .flex_1()
-                .overflow_y_scroll()
-                .pr(px(4.))
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(field_label("Install folder"))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.))
-                                .child(input_box(&draft.apps_dir_input).flex_1())
-                                .child(secondary_btn(
-                                    "settings-browse-dir",
-                                    "Browse",
-                                    cx.listener(|s, _, window, cx| {
-                                        s.browse_apps_dir(window, cx);
+    let section_title = match section {
+        SettingsSection::General => "General",
+        SettingsSection::Catalog => "Catalog",
+        SettingsSection::GitHub => "GitHub",
+        SettingsSection::Storage => "Storage",
+        SettingsSection::Shortcuts => "Shortcuts",
+    };
+
+    let body = match section {
+        SettingsSection::General => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .child("Appearance"),
+                            )
+                            .child(helper_caption("Choose Shelf's color theme")),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(36.))
+                            .p(px(3.))
+                            .rounded(px(RADIUS_FULL))
+                            .bg(c(BG_SURFACE_SOFT))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.))
+                            .children(
+                                [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System]
+                                    .into_iter()
+                                    .map(|mode| {
+                                        let active = theme_mode == mode;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "settings-theme-{}",
+                                                mode.label()
+                                            )))
+                                            .h(px(30.))
+                                            .px(px(14.))
+                                            .rounded(px(RADIUS_FULL))
+                                            .when(active, |s| {
+                                                s.bg(c(BG_CANVAS)).shadow(elevation_shadow())
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(13.))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                c(TEXT_INK)
+                                            } else {
+                                                c(TEXT_MUTED)
+                                            })
+                                            .hover(|s| s.text_color(c(TEXT_INK)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |s, _, window, cx| {
+                                                if let ModalState::Settings(d) = &mut s.modal {
+                                                    d.theme_mode = mode;
+                                                }
+                                                s.apply_theme(mode, window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(mode.label())
                                     }),
-                                ))
-                                .child(secondary_btn(
-                                    "settings-open-dir",
-                                    "Open",
-                                    cx.listener(|s, _, _, _| {
+                            ),
+                    ),
+            )
+            .child(divider())
+            .child(toggle_row_with_hint(
+                "toggle-startup",
+                "Check for updates on startup",
+                "Automatically checks GitHub Releases when Shelf opens",
+                check_startup,
+                cx.listener(|s, _, _, cx| {
+                    if let ModalState::Settings(d) = &mut s.modal {
+                        d.check_on_startup = !d.check_on_startup;
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(divider())
+            .child(toggle_row_with_hint(
+                "toggle-shortcuts",
+                "Start Menu shortcuts",
+                "Creates Windows Start Menu entries for portable apps",
+                create_shortcuts,
+                cx.listener(|s, _, _, cx| {
+                    if let ModalState::Settings(d) = &mut s.modal {
+                        d.create_shortcuts = !d.create_shortcuts;
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(field_label("Install folder"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(input_box(&draft.apps_dir_input, apps_dir_focused).flex_1())
+                            .child(secondary_btn(
+                                "settings-browse-dir",
+                                "Browse",
+                                cx.listener(|s, _, window, cx| {
+                                    s.browse_apps_dir(window, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.))
+                            .text_size(px(12.))
+                            .text_color(c(TEXT_MUTED))
+                            .child("Where portable apps are extracted.")
+                            .child(
+                                div()
+                                    .id("settings-open-dir")
+                                    .text_color(c(TEXT_INK))
+                                    .hover(|s| s.underline())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|s, _, _, _| {
                                         let _ = platform::open_folder_in_explorer(&s.paths.apps_dir);
-                                    }),
-                                ))
-                                .child(secondary_btn(
-                                    "settings-reset-dir",
-                                    "Reset",
-                                    cx.listener(|s, _, window, cx| {
+                                    }))
+                                    .child("Open folder"),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-reset-dir")
+                                    .text_color(c(TEXT_INK))
+                                    .hover(|s| s.underline())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|s, _, window, cx| {
                                         let default_apps = s.paths.root.join("apps");
                                         let val = default_apps.display().to_string();
                                         if let ModalState::Settings(d) = &s.modal {
-                                            d.apps_dir_input
-                                                .update(cx, |inp, cx| inp.set_value(val, window, cx));
+                                            d.apps_dir_input.update(cx, |inp, cx| {
+                                                inp.set_value(val, window, cx)
+                                            });
                                         }
                                         cx.notify();
-                                    }),
-                                )),
-                        )
-                        .child(helper_caption("Where Shelf installs portable apps")),
-                )
-                .child(
+                                    }))
+                                    .child("Reset"),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+
+        SettingsSection::Catalog => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(toggle_row_with_hint(
+                "toggle-community",
+                "Community apps",
+                "Show and sync open-source Windows apps from the main catalog",
+                enable_community,
+                cx.listener(|s, _, _, cx| {
+                    if let ModalState::Settings(d) = &mut s.modal {
+                        d.enable_community_apps = !d.enable_community_apps;
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(FONT_MONO)
+                            .text_size(px(12.))
+                            .text_color(c(TEXT_MUTED))
+                            .truncate()
+                            .child(catalog_status),
+                    )
+                    .when(enable_community, |el| {
+                        el.child(div().flex_shrink_0().child(secondary_btn(
+                            "settings-sync-catalog",
+                            "Sync now",
+                            cx.listener(|s, _, _, cx| {
+                                s.start_check_all_updates();
+                                cx.notify();
+                            }),
+                        )))
+                    }),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .child("My Apps backup"),
+                            )
+                            .child(helper_caption(
+                                "Export or import your personal app list (no secrets)",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(compact_secondary_btn(
+                                "settings-export",
+                                "Export",
+                                cx.listener(|s, _, window, cx| {
+                                    s.export_my_apps_dialog(window, cx);
+                                }),
+                            ))
+                            .child(compact_secondary_btn(
+                                "settings-import",
+                                "Import",
+                                cx.listener(|s, _, window, cx| {
+                                    s.import_my_apps_dialog(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .when(!hidden_apps.is_empty(), |el| {
+                el.child(divider()).child(
                     div()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(c(BG_DEEPEST))
-                        .border_1()
-                        .border_color(hairline_default())
                         .flex()
                         .flex_col()
-                        .gap(px(12.))
-                        .child(toggle_row_with_hint(
-                            "toggle-startup",
-                            "Check for updates on startup",
-                            "Checks GitHub Releases automatically when Shelf opens",
-                            check_startup,
-                            cx.listener(|s, _, _, cx| {
-                                if let ModalState::Settings(d) = &mut s.modal {
-                                    d.check_on_startup = !d.check_on_startup;
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().h(px(1.)).bg(hairline_default()))
-                        .child(toggle_row_with_hint(
-                            "toggle-shortcuts",
-                            "Start Menu shortcuts",
-                            "Creates Windows Start Menu entries for portable apps",
-                            create_shortcuts,
-                            cx.listener(|s, _, _, cx| {
-                                if let ModalState::Settings(d) = &mut s.modal {
-                                    d.create_shortcuts = !d.create_shortcuts;
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(c(BG_DEEPEST))
-                        .border_1()
-                        .border_color(hairline_default())
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(toggle_row_with_hint(
-                            "toggle-community",
-                            "Enable Community apps",
-                            "Show and sync open-source Windows apps from the main Community catalog",
-                            enable_community,
-                            cx.listener(|s, _, _, cx| {
-                                if let ModalState::Settings(d) = &mut s.modal {
-                                    d.enable_community_apps = !d.enable_community_apps;
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().h(px(1.)).bg(hairline_default()))
+                        .gap(px(10.))
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(TEXT_INK))
+                                        .child(format!("Hidden apps ({hidden_count})")),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-restore-all-hidden")
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(TEXT_INK))
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.restore_all_community_apps();
+                                            cx.notify();
+                                        }))
+                                        .child("Restore all"),
+                                ),
+                        )
+                        .children(hidden_apps.into_iter().map(|(id, label)| {
+                            let id_restore = id.clone();
+                            div()
+                                .py(px(6.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(hairline_soft())
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .text_color(c(TEXT_INK))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("restore-hidden-{id}")))
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(SEMANTIC_POSITIVE))
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            s.restore_community_app(&id_restore);
+                                            cx.notify();
+                                        }))
+                                        .child("Restore"),
+                                )
+                        })),
+                )
+            })
+            .into_any_element(),
+
+        SettingsSection::GitHub => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(field_label("GitHub token (optional)"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(svg_icon("shield", 12., token_status_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(token_status_color)
+                                            .child(token_status_label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        if token_configured && !clear_token_requested && !editing_token {
+                            div()
+                                .p(px(14.))
+                                .rounded(px(RADIUS_MD))
+                                .bg(c(BG_SURFACE_SOFT))
+                                .border_1()
+                                .border_color(hairline_soft())
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -235,103 +518,98 @@ pub(super) fn render_settings_modal(
                                 .gap(px(12.))
                                 .child(
                                     div()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(12.))
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(format!(
-                                            "{catalog_status} · {my_apps_count} in My Apps"
-                                        )),
-                                )
-                                .when(enable_community, |el| {
-                                    el.child(secondary_btn(
-                                        "settings-sync-catalog",
-                                        "Sync now",
-                                        cx.listener(|s, _, _, cx| {
-                                            s.start_check_all_updates();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                }),
-                        )
-                        .when(!hidden_apps.is_empty(), |el| {
-                            el.child(div().h(px(1.)).bg(hairline_default()))
-                                .child(
-                                    div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(px(12.))
+                                        .gap(px(10.))
+                                        .child(svg_icon(
+                                            "check-circle",
+                                            18.,
+                                            c(SEMANTIC_POSITIVE),
+                                        ))
                                         .child(
                                             div()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(c(TEXT_SECONDARY))
-                                                .child(format!(
-                                                    "Hidden community apps ({hidden_count})"
-                                                )),
-                                        )
-                                        .child(secondary_btn(
-                                            "settings-restore-all-hidden",
-                                            "Restore all",
-                                            cx.listener(|s, _, _, cx| {
-                                                s.restore_all_community_apps();
-                                                cx.notify();
-                                            }),
-                                        )),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(c(TEXT_INK))
+                                                        .child("GitHub token connected"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(12.))
+                                                        .text_color(c(TEXT_MUTED))
+                                                        .truncate()
+                                                        .child(
+                                                            "ghp_•••••••• · DPAPI encrypted",
+                                                        ),
+                                                ),
+                                        ),
                                 )
                                 .child(
-                                    div().flex().flex_row().flex_wrap().gap(px(6.)).children(
-                                        hidden_apps.into_iter().map(|(id, label)| {
-                                            let id_restore = id.clone();
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(compact_secondary_btn(
+                                            "settings-replace-token",
+                                            "Replace",
+                                            cx.listener(|s, _, window, cx| {
+                                                if let ModalState::Settings(d) = &mut s.modal {
+                                                    d.editing_token = true;
+                                                    d.token_input
+                                                        .update(cx, |inp, cx| inp.focus(window, cx));
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
                                             div()
-                                                .id(SharedString::from(format!(
-                                                    "restore-hidden-{id}"
-                                                )))
-                                                .h(px(28.))
-                                                .px(px(10.))
-                                                .rounded(px(6.))
-                                                .bg(c(BG_RAISED))
+                                                .id("settings-clear-token")
+                                                .h(px(36.))
+                                                .px(px(14.))
+                                                .rounded(px(RADIUS_SM))
                                                 .border_1()
-                                                .border_color(hairline_default())
-                                                .hover(|s| s.border_color(hairline_hover()))
+                                                .border_color(c_alpha(SEMANTIC_NEGATIVE, 0.35))
+                                                .hover(|s| s.bg(c_alpha(SEMANTIC_NEGATIVE, 0.08)))
                                                 .cursor_pointer()
                                                 .flex()
-                                                .flex_row()
                                                 .items_center()
-                                                .gap(px(6.))
-                                                .text_size(px(12.))
-                                                .on_click(cx.listener(move |s, _, _, cx| {
-                                                    s.restore_community_app(&id_restore);
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c(SEMANTIC_NEGATIVE))
+                                                .on_click(cx.listener(|s, _, window, cx| {
+                                                    if let ModalState::Settings(d) = &mut s.modal {
+                                                        d.clear_token_requested = true;
+                                                        d.editing_token = false;
+                                                        d.token_input.update(cx, |inp, cx| {
+                                                            inp.set_value("", window, cx);
+                                                        });
+                                                    }
                                                     cx.notify();
                                                 }))
-                                                .child(
-                                                    div()
-                                                        .text_color(c(TEXT_PRIMARY))
-                                                        .child(label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(c(SEMANTIC_POSITIVE))
-                                                        .child("Restore"),
-                                                )
-                                        }),
-                                    ),
+                                                .child("Revoke"),
+                                        ),
                                 )
-                        }),
-                )
-                .child(
-                    div()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(c(BG_DEEPEST))
-                        .border_1()
-                        .border_color(hairline_default())
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
+                                .into_any_element()
+                        } else if clear_token_requested {
                             div()
+                                .p(px(14.))
+                                .rounded(px(RADIUS_MD))
+                                .bg(c_alpha(SEMANTIC_NEGATIVE, 0.08))
+                                .border_1()
+                                .border_color(c_alpha(SEMANTIC_NEGATIVE, 0.25))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -339,278 +617,483 @@ pub(super) fn render_settings_modal(
                                 .gap(px(12.))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.))
+                                        .gap(px(2.))
                                         .child(
                                             div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(c(TEXT_PRIMARY))
-                                                .child("My Apps backup"),
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(SEMANTIC_NEGATIVE))
+                                                .child("GitHub token will be revoked"),
                                         )
                                         .child(helper_caption(
-                                            "Exports your personal app list only — never tokens or secrets",
+                                            "Click Save settings to remove it from this device.",
                                         )),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(8.))
-                                        .child(secondary_btn(
-                                            "settings-export",
-                                            "Export",
-                                            cx.listener(|s, _, window, cx| {
-                                                s.export_my_apps_dialog(window, cx);
-                                            }),
-                                        ))
-                                        .child(secondary_btn(
-                                            "settings-import",
-                                            "Import",
-                                            cx.listener(|s, _, window, cx| {
-                                                s.import_my_apps_dialog(window, cx);
-                                            }),
-                                        )),
-                                ),
-                        ),
-                )
+                                .child(div().flex_shrink_0().child(compact_secondary_btn(
+                                    "settings-undo-revoke",
+                                    "Undo",
+                                    cx.listener(|s, _, _, cx| {
+                                        if let ModalState::Settings(d) = &mut s.modal {
+                                            d.clear_token_requested = false;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(input_box(&draft.token_input, token_focused).flex_1())
+                                .when(editing_token, |row| {
+                                    row.child(secondary_btn(
+                                        "settings-cancel-replace-token",
+                                        "Cancel",
+                                        cx.listener(|s, _, window, cx| {
+                                            if let ModalState::Settings(d) = &mut s.modal {
+                                                d.editing_token = false;
+                                                d.token_input.update(cx, |inp, cx| {
+                                                    inp.set_value("", window, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .into_any_element()
+                        },
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(10.))
+                            .child(helper_caption(
+                                "Needed for private repos, higher rate limits, and in-app Community requests.",
+                            ))
+                            .child(
+                                div()
+                                    .id("settings-create-token-link")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .hover(|s| s.underline())
+                                    .cursor_pointer()
+                                    .on_click(|_, _, _| {
+                                        let _ = platform::open_url(
+                                            shelf::core::github::GITHUB_CREATE_TOKEN_URL,
+                                        );
+                                    })
+                                    .child("Create token on GitHub")
+                                    .child(svg_icon("external-link", 11., c(TEXT_INK))),
+                            ),
+                    ),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(field_label_with_info(
+                        "info-catalog-url",
+                        "Custom catalog URL",
+                        "Override Shelf's default Community catalog with your own HTTPS JSON feed. Leave empty to use the built-in catalog.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(
+                                input_box(&draft.catalog_url_input, catalog_url_focused).flex_1(),
+                            )
+                            .child(secondary_btn(
+                                "settings-reset-cat",
+                                "Reset",
+                                cx.listener(|s, _, window, cx| {
+                                    if let ModalState::Settings(d) = &s.modal {
+                                        d.catalog_url_input
+                                            .update(cx, |inp, cx| inp.set_value("", window, cx));
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(helper_caption(
+                        "Optional HTTPS JSON feed overriding the built-in Community catalog.",
+                    )),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(field_label_with_info(
+                        "info-self-repo",
+                        "Shelf update repository",
+                        "GitHub owner/repo (e.g. devDocs404/Shelf) used to check for new Shelf releases. Leave empty to disable self-update checks.",
+                    ))
+                    .child(input_box(&draft.self_repo_input, self_repo_focused))
+                    .child(helper_caption(
+                        "Optional owner/repo used to check for Shelf updates.",
+                    )),
+            )
+            .into_any_element(),
+
+        SettingsSection::Storage => div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .p(px(16.))
+                    .rounded(px(RADIUS_MD))
+                    .bg(c(BG_SURFACE_SOFT))
+                    .border_1()
+                    .border_color(hairline_soft())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("Managed portable apps"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(TEXT_INK))
+                                    .child(format_bytes(app_state.managed_disk_bytes)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(12.))
+                            .text_color(c(TEXT_MUTED))
+                            .child(app_state.paths.root.display().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .child("Data folder"),
+                            )
+                            .child(helper_caption(
+                                "Contains config, installed state, icons, and caches",
+                            )),
+                    )
+                    .child(div().flex_shrink_0().child(secondary_btn(
+                        "settings-open-data",
+                        "Open folder",
+                        cx.listener(|s, _, _, _| {
+                            let _ = platform::open_folder_in_explorer(&s.paths.root);
+                        }),
+                    ))),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .child("Cache"),
+                            )
+                            .child(helper_caption(
+                                "Clears cached icons, release metadata, and READMEs",
+                            )),
+                    )
+                    .child(div().flex_shrink_0().child(secondary_btn(
+                        "settings-clear-cache",
+                        "Clear cache",
+                        cx.listener(|s, _, _, _| {
+                            s.clear_app_cache();
+                        }),
+                    ))),
+            )
+            .into_any_element(),
+
+        SettingsSection::Shortcuts => {
+            let rows: &[(&str, &[&str])] = &[
+                ("Focus search", &["Ctrl", "K"]),
+                ("Add app or request", &["Ctrl", "N"]),
+                ("Open Settings", &["Ctrl", ","]),
+                ("Open Help & Guide", &["F1"]),
+                ("Refresh & check updates", &["F5"]),
+                ("Refresh (alternate)", &["Ctrl", "R"]),
+                ("Switch to Apps", &["Ctrl", "1"]),
+                ("Switch to Installed", &["Ctrl", "2"]),
+                ("Switch to Updates", &["Ctrl", "3"]),
+                ("Close modal or clear search", &["Esc"]),
+            ];
+            let mut col = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
                 .child(
+                    div().pb(px(12.)).child(helper_caption(
+                        "Keyboard shortcuts active anywhere in Shelf.",
+                    )),
+                );
+            for (idx, (label, keys)) in rows.iter().enumerate() {
+                col = col.child(
                     div()
-                        .id("settings-advanced-toggle")
-                        .h(px(36.))
-                        .px(px(12.))
-                        .rounded(px(8.))
-                        .bg(c(BG_RAISED))
-                        .border_1()
-                        .border_color(hairline_default())
-                        .hover(|s| s.border_color(hairline_hover()))
-                        .cursor_pointer()
+                        .py(px(8.))
+                        .when(idx > 0, |el| el.border_t_1().border_color(hairline_soft()))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let ModalState::Settings(d) = &mut s.modal {
-                                d.show_advanced = !d.show_advanced;
-                            }
-                            cx.notify();
-                        }))
+                        .gap(px(16.))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(svg_icon(
-                                    if show_advanced {
-                                        "chevron-down"
-                                    } else {
-                                        "chevron-right"
-                                    },
-                                    14.,
-                                    c(TEXT_SECONDARY),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(TEXT_PRIMARY))
-                                        .child("Advanced"),
-                                ),
+                                .text_size(px(14.))
+                                .text_color(c(TEXT_INK))
+                                .child(*label),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .text_color(c(TEXT_MUTED))
-                                .child("GitHub token, catalog feed, cache"),
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .children(keys.iter().map(|k| {
+                                    div()
+                                        .h(px(26.))
+                                        .px(px(9.))
+                                        .rounded(px(6.))
+                                        .bg(c(BG_SURFACE_SOFT))
+                                        .border_1()
+                                        .border_color(hairline_default())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(TEXT_INK))
+                                        .child(*k)
+                                })),
                         ),
-                )
-                .when(show_advanced, |el| {
-                    el.child(
-                        div()
-                            .p(px(16.))
-                            .rounded(px(8.))
-                            .bg(c(BG_DEEPEST))
-                            .border_1()
-                            .border_color(hairline_default())
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(field_label("GitHub token (optional)"))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .child(svg_icon(
-                                                        "shield",
-                                                        12.,
-                                                        token_status_text.1,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(token_status_text.1)
-                                                            .child(token_status_text.0),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(8.))
-                                            .child(input_box(&draft.token_input).flex_1())
-                                            .when(
-                                                token_configured && !clear_token_requested,
-                                                |row| {
-                                                    row.child(danger_btn(
-                                                        "settings-clear-token",
-                                                        "Remove",
-                                                        cx.listener(|s, _, window, cx| {
-                                                            if let ModalState::Settings(d) =
-                                                                &mut s.modal
-                                                            {
-                                                                d.clear_token_requested = true;
-                                                                d.token_input.update(
-                                                                    cx,
-                                                                    |inp, cx| {
-                                                                        inp.set_value(
-                                                                            "", window, cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                            }
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                },
-                                            ),
-                                    )
-                                    .child(helper_caption(
-                                        "Not required for public apps. Add a token only if you track private repositories or hit GitHub's 60 requests per hour limit. Stored encrypted with Windows DPAPI.",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(field_label("Custom catalog URL"))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(8.))
-                                            .child(input_box(&draft.catalog_url_input).flex_1())
-                                            .child(secondary_btn(
-                                                "settings-reset-cat",
-                                                "Reset",
-                                                cx.listener(|s, _, window, cx| {
-                                                    if let ModalState::Settings(d) = &s.modal {
-                                                        d.catalog_url_input.update(
-                                                            cx,
-                                                            |inp, cx| {
-                                                                inp.set_value("", window, cx);
-                                                            },
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )),
-                                    )
-                                    .child(helper_caption(
-                                        "Optional HTTPS feed URL overriding the built-in Community catalog",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(field_label("Self-update repository"))
-                                    .child(input_box(&draft.self_repo_input))
-                                    .child(helper_caption(
-                                        "Optional owner/repo used to check for Shelf updates",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .pt(px(8.))
-                                    .border_t_1()
-                                    .border_color(hairline_default())
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .font_family(FONT_MONO)
-                                            .text_size(px(11.))
-                                            .text_color(c(TEXT_MUTED))
-                                            .truncate()
-                                            .child(format!("Data: {}", app_state.paths.root.display())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(8.))
-                                            .child(secondary_btn(
-                                                "settings-open-data",
-                                                "Data folder",
-                                                cx.listener(|s, _, _, _| {
-                                                    let _ = platform::open_folder_in_explorer(
-                                                        &s.paths.root,
-                                                    );
-                                                }),
-                                            ))
-                                            .child(secondary_btn(
-                                                "settings-clear-cache",
-                                                "Clear cache",
-                                                cx.listener(|s, _, _, _| {
-                                                    s.clear_app_cache();
-                                                }),
-                                            )),
-                                    ),
-                            ),
-                    )
-                }),
-        )
+                );
+            }
+            col.into_any_element()
+        }
+    };
+
+    let dialog = div()
+        .id("settings-dialog")
+        .w(px(820.))
+        .h(px(600.))
+        .max_w_full()
+        .max_h_full()
+        .rounded(px(RADIUS_LG))
+        .bg(c(BG_CANVAS))
+        .border_1()
+        .border_color(hairline_default())
+        .shadow(elevation_shadow())
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
+            // Main 2-pane split
             div()
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .flex_row()
-                .justify_end()
-                .gap(px(8.))
-                .child(secondary_btn(
-                    "settings-cancel",
-                    "Cancel",
-                    cx.listener(|s, _, _, cx| {
-                        s.modal = ModalState::None;
-                        cx.notify();
-                    }),
-                ))
-                .child(primary_btn(
+                .child(
+                    // Left sidebar
+                    div()
+                        .w(px(200.))
+                        .flex_shrink_0()
+                        .h_full()
+                        .p(px(16.))
+                        .rounded_tl(px(RADIUS_LG))
+                        .bg(c(BG_SURFACE_SOFT))
+                        .border_r_1()
+                        .border_color(hairline_soft())
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .pt(px(4.))
+                                .pb(px(14.))
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(TEXT_INK))
+                                .child("Settings"),
+                        )
+                        .child(sidebar_item(
+                            "sliders",
+                            "General",
+                            SettingsSection::General,
+                            section == SettingsSection::General,
+                            cx,
+                        ))
+                        .child(sidebar_item(
+                            "globe",
+                            "Catalog",
+                            SettingsSection::Catalog,
+                            section == SettingsSection::Catalog,
+                            cx,
+                        ))
+                        .child(sidebar_item(
+                            "github",
+                            "GitHub",
+                            SettingsSection::GitHub,
+                            section == SettingsSection::GitHub,
+                            cx,
+                        ))
+                        .child(sidebar_item(
+                            "hard-drive",
+                            "Storage",
+                            SettingsSection::Storage,
+                            section == SettingsSection::Storage,
+                            cx,
+                        ))
+                        .child(sidebar_item(
+                            "keyboard",
+                            "Shortcuts",
+                            SettingsSection::Shortcuts,
+                            section == SettingsSection::Shortcuts,
+                            cx,
+                        )),
+                )
+                .child(
+                    // Right content pane
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(24.))
+                                .pt(px(18.))
+                                .pb(px(14.))
+                                .border_b_1()
+                                .border_color(hairline_soft())
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_INK))
+                                        .child(section_title),
+                                )
+                                .child(close_modal_btn("close-settings", cx)),
+                        )
+                        .child(
+                            div()
+                                .id("settings-scroll-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(px(20.))
+                                .child(body),
+                        ),
+                ),
+        )
+        .child(
+            // Fixed footer (transparent so outer dialog corners stay cleanly rounded)
+            div()
+                .h(px(68.))
+                .flex_shrink_0()
+                .px(px(24.))
+                .border_t_1()
+                .border_color(hairline_soft())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(12.))
+                        .text_color(c(TEXT_MUTED))
+                        .child(format!("Shelf {} · by SMH Labs", self_update::current_version())),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(secondary_btn(
+                            "settings-cancel",
+                            "Cancel",
+                            cx.listener(|s, _, window, cx| {
+                                s.close_modal(window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(primary_btn(
                     "settings-save",
                     "Save settings",
-                    cx.listener(|s, _, _, cx| {
+                    cx.listener(|s, _, window, cx| {
                         if s.config_load_failed {
                             s.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
                             cx.notify();
@@ -627,6 +1110,7 @@ pub(super) fn render_settings_modal(
                         let check_on_startup = d.check_on_startup;
                         let create_shortcuts = d.create_shortcuts;
                         let clear_token_requested = d.clear_token_requested;
+                        let next_theme_mode = d.theme_mode;
 
                         let normalized = match normalize_settings_inputs(
                             &s.paths.root,
@@ -656,6 +1140,7 @@ pub(super) fn render_settings_modal(
                         next_config.enable_community_apps = enable_community;
                         next_config.check_updates_on_startup = check_on_startup;
                         next_config.create_start_menu_shortcuts = create_shortcuts;
+                        next_config.theme_mode = next_theme_mode;
 
                         let token_res = if !new_token.is_empty() {
                             match storage::save_github_token(&next_paths, Some(&new_token)) {
@@ -694,6 +1179,8 @@ pub(super) fn render_settings_modal(
                                 s.config = next_config;
                                 s.paths = next_paths;
                                 s.modal = ModalState::None;
+                                window.focus(&s.focus_handle);
+                                s.apply_theme(s.config.theme_mode, window, cx);
                                 s.rebuild_merged_apps();
                                 s.spawn_icon_fetches();
                                 s.start_check_all_updates();
@@ -705,9 +1192,120 @@ pub(super) fn render_settings_modal(
                         cx.notify();
                     }),
                 )),
+                ),
         );
 
     wrap_centered_modal("settings", dialog, cx)
+}
+
+fn sidebar_item(
+    icon: &'static str,
+    label: &'static str,
+    target: SettingsSection,
+    active: bool,
+    cx: &mut Context<ShelfApp>,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("settings-nav-{label}")))
+        .h(px(38.))
+        .px(px(12.))
+        .rounded(px(10.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .when(active, |s| {
+            s.bg(c(BG_CANVAS))
+                .border_1()
+                .border_color(hairline_soft())
+                .shadow(elevation_shadow())
+        })
+        .when(!active, |s| s.border_1().border_color(rgba(0x00000000)))
+        .text_size(px(14.))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active { c(TEXT_INK) } else { c(TEXT_MUTED) })
+        .hover(|s| s.text_color(c(TEXT_INK)))
+        .cursor_pointer()
+        .on_click(cx.listener(move |s, _, _, cx| {
+            if let ModalState::Settings(d) = &mut s.modal {
+                d.active_section = target;
+            }
+            cx.notify();
+        }))
+        .child(svg_icon(
+            icon,
+            15.,
+            if active { c(TEXT_INK) } else { c(TEXT_MUTED) },
+        ))
+        .child(label)
+}
+
+fn divider() -> Div {
+    div().h(px(1.)).w_full().bg(hairline_soft())
+}
+
+fn field_label_with_info(
+    id: &'static str,
+    label: &'static str,
+    tip: &'static str,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .child(field_label(label))
+        .child(
+            div()
+                .id(id)
+                .size(px(20.))
+                .rounded(px(RADIUS_FULL))
+                .hover(|s| s.bg(c(BG_SURFACE_SOFT)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .tooltip(move |w, cx| {
+                    Tooltip::element(move |_, _| {
+                        div()
+                            .max_w(px(260.))
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .child(tip)
+                    })
+                    .build(w, cx)
+                })
+                .child(svg_icon("info", 13., c(TEXT_MUTED))),
+        )
+}
+
+fn compact_secondary_btn(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(36.))
+        .px(px(14.))
+        .rounded(px(RADIUS_SM))
+        .bg(c(BG_CANVAS))
+        .border_1()
+        .border_color(hairline_default())
+        .hover(|s| s.bg(c(BG_SURFACE_SOFT)).border_color(c(TEXT_INK)))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(c(TEXT_INK))
+        .on_click(on_click)
+        .child(label)
 }
 
 #[cfg(test)]

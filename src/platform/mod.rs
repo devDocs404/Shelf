@@ -54,7 +54,14 @@ mod stub {
 
     pub fn wait_for_process_exit(_pid: u32, _timeout: std::time::Duration) {}
 
-    pub fn apply_dark_window_chrome(_window: &gpui::Window, _light: bool, _p: suite_tokens::Palette) {}
+    pub fn apply_dark_window_chrome(
+        _window: &gpui::Window,
+        _light: bool,
+        _bg: u32,
+        _text: u32,
+        _border: u32,
+    ) {
+    }
 
     pub fn toggle_window_maximize(_window: &gpui::Window) {}
 

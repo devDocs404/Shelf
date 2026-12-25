@@ -2,58 +2,76 @@ name: Validate Community Catalog
 
 on:
   pull_request:
+    paths:
+      - 'catalog/community.json'
+      - 'catalog/schema.json'
+      - 'catalog/manifest-schema.json'
+      - 'scripts/validate-catalog.py'
+      - '.github/workflows/validate-catalog.yml'
   push:
     branches: [main]
     paths:
       - 'catalog/community.json'
       - 'catalog/schema.json'
+      - 'catalog/manifest-schema.json'
+      - 'scripts/validate-catalog.py'
 
 jobs:
   validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
       - name: Install jsonschema validator
         run: python3 -m pip install --quiet jsonschema
-      - name: Validate community.json against schema.json and semantic rules
+
+      - name: Validate community.json, schemas, and semantic rules
+        run: python3 scripts/validate-catalog.py
+
+      - name: Live-validate added or modified Community apps on PR
+        if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 - <<'PY'
           import json
-          from jsonschema import Draft7Validator
+          import os
+          import subprocess
+          import sys
 
-          with open("catalog/schema.json", "r", encoding="utf-8") as f:
-              schema = json.load(f)
-          with open("catalog/community.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-
-          Draft7Validator.check_schema(schema)
-          validator = Draft7Validator(schema)
-          errors = sorted(validator.iter_errors(data), key=lambda e: list(e.absolute_path))
-          if errors:
-              details = "\n".join(
-                  f"  - {'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}"
-                  for e in errors
+          base_sha = os.environ["BASE_SHA"]
+          cur = json.load(open("catalog/community.json", encoding="utf-8"))
+          try:
+              prev_raw = subprocess.check_output(
+                  ["git", "show", f"{base_sha}:catalog/community.json"],
+                  text=True,
               )
-              raise SystemExit(f"Schema validation failed:\n{details}")
+              prev = json.loads(prev_raw)
+              prev_map = {a["id"]: a for a in prev.get("apps", [])}
+          except Exception:
+              prev_map = {}
 
-          apps = data["apps"]
-          assert len(apps) > 0, "apps must be a non-empty list"
+          changed_repos = [
+              app["source"]["repo"]
+              for app in cur.get("apps", [])
+              if prev_map.get(app["id"]) != app
+          ]
+          if not changed_repos:
+              print("No added or modified app entries to live-validate.")
+              raise SystemExit(0)
 
-          seen_ids = set()
-          for app in apps:
-              app_id = app["id"]
-              assert app_id not in seen_ids, f"Duplicate app id: {app_id}"
-              seen_ids.add(app_id)
-              assert not app.get("user_added", False), f"Community app {app_id} must not set user_added=true"
-              for field in ("icon_url", "homepage"):
-                  val = app.get(field)
-                  if val is not None:
-                      assert val.startswith("https://"), f"{app_id}.{field} must use https://"
-
-          print(f"Validated {len(apps)} community catalog entries against catalog/schema.json.")
+          cmd = [sys.executable, "scripts/validate-catalog.py", "--live"]
+          for repo in changed_repos:
+              cmd.extend(["--repo", repo])
+          raise SystemExit(subprocess.call(cmd))
           PY

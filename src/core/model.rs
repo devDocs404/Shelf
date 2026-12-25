@@ -4,12 +4,108 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Severity of a Community catalog takedown tombstone.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalSeverity {
+    Delisted,
+    Security,
+}
+
+/// Tombstone record for an app removed from the Community catalog.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemovedApp {
+    pub id: String,
+    pub removed_at: String,
+    pub reason: String,
+    pub severity: RemovalSeverity,
+}
+
 /// Top-level catalog JSON document (embedded starter or remote sync).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Catalog {
     pub version: u32,
     pub name: String,
     pub apps: Vec<CatalogApp>,
+    #[serde(default)]
+    pub removed_apps: Vec<RemovedApp>,
+}
+
+/// Publisher-authored installer configuration inside `shelf.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShelfManifestInstaller {
+    pub asset_patterns: Vec<String>,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub checksum_patterns: Vec<String>,
+    pub executable: String,
+    pub install_kind: InstallKind,
+    #[serde(default)]
+    pub silent_args: Option<Vec<String>>,
+}
+
+/// Standardized repository-root `shelf.json` manifest required for Community apps.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShelfManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+    pub category: String,
+    pub accent: String,
+    pub icon: String,
+    #[serde(default)]
+    pub homepage: Option<String>,
+    pub installer: ShelfManifestInstaller,
+}
+
+impl ShelfManifest {
+    /// Validates and converts this manifest into a `CatalogApp` for the given repository.
+    pub fn into_catalog_app(&self, repo_slug: &str, author: &str) -> Result<CatalogApp, String> {
+        validate_shelf_manifest(self)?;
+        let slug = normalize_repo_slug(repo_slug)?;
+        let author_trimmed = author.trim();
+        let author = if author_trimmed.is_empty() {
+            slug.split('/').next().unwrap_or(&slug).to_string()
+        } else {
+            author_trimmed.to_string()
+        };
+        let icon_url = format!(
+            "https://raw.githubusercontent.com/{slug}/HEAD/{}",
+            self.icon.trim()
+        );
+        let homepage = self
+            .homepage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(format!("https://github.com/{slug}")));
+
+        let app = CatalogApp {
+            id: self.id.clone(),
+            name: self.name.trim().to_string(),
+            tagline: self.tagline.trim().to_string(),
+            author,
+            category: self.category.trim().to_string(),
+            accent: self.accent.clone(),
+            icon_url: Some(icon_url),
+            homepage,
+            source: AppSource::GithubRelease {
+                repo: slug,
+                asset_patterns: self.installer.asset_patterns.clone(),
+                exclude_patterns: self.installer.exclude_patterns.clone(),
+                checksum_patterns: self.installer.checksum_patterns.clone(),
+                executable: Some(self.installer.executable.trim().to_string()),
+                install_kind: self.installer.install_kind,
+                silent_args: self.installer.silent_args.clone(),
+            },
+            user_added: false,
+        };
+        validate_community_app(&app)?;
+        Ok(app)
+    }
 }
 
 /// Application entry displayed on Shelf.
@@ -55,6 +151,10 @@ impl InstallKind {
 
     pub fn is_portable(self) -> bool {
         matches!(self, Self::PortableExe | Self::PortableZip)
+    }
+
+    pub fn is_setup_installer(self) -> bool {
+        matches!(self, Self::NsisInstaller | Self::MsiInstaller)
     }
 }
 
@@ -185,10 +285,38 @@ pub struct InstalledApp {
     #[serde(default)]
     pub shortcuts: Vec<PathBuf>,
     pub installed_at_unix: u64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub was_community: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Appearance mode preference for Shelf's UI.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::System => "System",
+        }
+    }
 }
 
 /// User configuration persisted in `config.json`.
@@ -207,6 +335,8 @@ pub struct ShelfConfig {
     pub check_updates_on_startup: bool,
     pub create_start_menu_shortcuts: bool,
     pub shelf_self_repo: Option<String>,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
 }
 
 impl Default for ShelfConfig {
@@ -221,6 +351,7 @@ impl Default for ShelfConfig {
             check_updates_on_startup: true,
             create_start_menu_shortcuts: true,
             shelf_self_repo: None,
+            theme_mode: ThemeMode::System,
         }
     }
 }
@@ -637,6 +768,104 @@ pub fn sanitize_path_label(raw: &str) -> String {
     }
 }
 
+/// Validates that `id` conforms to the strict Community catalog format (`^[a-z0-9-]+$`).
+pub fn is_schema_catalog_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Validates a `#RRGGBB` hex accent string.
+pub fn is_valid_hex_accent(hex: &str) -> bool {
+    hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a repo-relative PNG icon path inside `shelf.json` (no traversal, absolute paths, or whitespace).
+pub fn validate_relative_icon_path(raw: &str) -> Result<&str, String> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("Invalid manifest icon path: {raw:?}"));
+    }
+    if !raw.to_ascii_lowercase().ends_with(".png") {
+        return Err(format!("Manifest icon must be a .png file: {raw:?}"));
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("Invalid segment in manifest icon path: {raw:?}"));
+        }
+    }
+    Ok(raw)
+}
+
+/// Validates a repository-root `shelf.json` manifest against the unified Community standard.
+pub fn validate_shelf_manifest(manifest: &ShelfManifest) -> Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "Unsupported shelf.json schema_version {} (expected 1)",
+            manifest.schema_version
+        ));
+    }
+    if !is_schema_catalog_id(&manifest.id) {
+        return Err(format!(
+            "Manifest id must contain only lowercase a-z, 0-9, and '-': {:?}",
+            manifest.id
+        ));
+    }
+    validate_app_id(&manifest.id)?;
+    for (field, val) in [
+        ("name", manifest.name.as_str()),
+        ("tagline", manifest.tagline.as_str()),
+        ("category", manifest.category.as_str()),
+    ] {
+        if val.trim().is_empty() {
+            return Err(format!("Manifest field '{field}' cannot be empty"));
+        }
+    }
+    if !is_valid_hex_accent(&manifest.accent) {
+        return Err(format!(
+            "Manifest accent must be a #RRGGBB hex color: {:?}",
+            manifest.accent
+        ));
+    }
+    validate_relative_icon_path(&manifest.icon)?;
+    if let Some(homepage) = manifest
+        .homepage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        super::github::validate_https_url(homepage)?;
+    }
+
+    let inst = &manifest.installer;
+    if !inst.install_kind.is_setup_installer() {
+        return Err(format!(
+            "Community manifest install_kind must be nsis_installer or msi_installer, got {:?}",
+            inst.install_kind
+        ));
+    }
+    if inst.asset_patterns.is_empty()
+        || inst.asset_patterns.iter().any(|p| p.trim().is_empty())
+    {
+        return Err("Manifest installer.asset_patterns must contain at least one non-empty pattern".into());
+    }
+    validate_filename(&inst.executable)?;
+    if let Some(args) = &inst.silent_args {
+        for arg in args {
+            validate_silent_arg(arg)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validates untrusted catalog app fields used to construct filesystem paths, URLs, or installer flags.
 pub fn validate_catalog_app(app: &CatalogApp) -> Result<(), String> {
     validate_app_id(&app.id)?;
@@ -661,10 +890,106 @@ pub fn validate_catalog_app(app: &CatalogApp) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates every entry in a catalog document before caching or merging.
+/// Enforces the single unified Community standard on a catalog app entry.
+pub fn validate_community_app(app: &CatalogApp) -> Result<(), String> {
+    validate_catalog_app(app)?;
+    if !is_schema_catalog_id(&app.id) {
+        return Err(format!(
+            "Community app id must contain only lowercase a-z, 0-9, and '-': {:?}",
+            app.id
+        ));
+    }
+    for (field, val) in [
+        ("name", app.name.as_str()),
+        ("tagline", app.tagline.as_str()),
+        ("author", app.author.as_str()),
+        ("category", app.category.as_str()),
+    ] {
+        if val.trim().is_empty() {
+            return Err(format!("Community app '{field}' cannot be empty"));
+        }
+    }
+    if !is_valid_hex_accent(&app.accent) {
+        return Err(format!(
+            "Community app accent must be a #RRGGBB hex color: {:?}",
+            app.accent
+        ));
+    }
+    let icon_url = app
+        .icon_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| "Community app requires an https:// icon_url".to_string())?;
+    super::github::validate_https_url(icon_url)?;
+    if let Some(homepage) = app
+        .homepage
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        super::github::validate_https_url(homepage)?;
+    }
+    let AppSource::GithubRelease {
+        asset_patterns,
+        executable,
+        install_kind,
+        ..
+    } = &app.source;
+    if !install_kind.is_setup_installer() {
+        return Err(format!(
+            "Community app {} must use nsis_installer or msi_installer (got {:?})",
+            app.id, install_kind
+        ));
+    }
+    if asset_patterns.is_empty() || asset_patterns.iter().any(|p| p.trim().is_empty()) {
+        return Err(format!(
+            "Community app {} must specify at least one non-empty asset_patterns entry",
+            app.id
+        ));
+    }
+    let exe = executable
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Community app {} must specify an executable filename", app.id))?;
+    validate_filename(exe)?;
+    Ok(())
+}
+
+/// Validates every entry and tombstone in a catalog document before caching or merging.
 pub fn validate_catalog(catalog: &Catalog) -> Result<(), String> {
+    let mut app_ids = std::collections::HashSet::new();
     for app in &catalog.apps {
         validate_catalog_app(app)?;
+        if !app_ids.insert(app.id.as_str()) {
+            return Err(format!("Duplicate catalog app id: {}", app.id));
+        }
+    }
+    let mut removed_ids = std::collections::HashSet::new();
+    for removed in &catalog.removed_apps {
+        validate_app_id(&removed.id)?;
+        if !is_schema_catalog_id(&removed.id) {
+            return Err(format!(
+                "Removed app id must contain only lowercase a-z, 0-9, and '-': {:?}",
+                removed.id
+            ));
+        }
+        if removed.removed_at.trim().is_empty() {
+            return Err(format!("Removed app {} is missing removed_at", removed.id));
+        }
+        if removed.reason.trim().is_empty() {
+            return Err(format!("Removed app {} is missing reason", removed.id));
+        }
+        if !removed_ids.insert(removed.id.as_str()) {
+            return Err(format!("Duplicate removed app id: {}", removed.id));
+        }
+        if app_ids.contains(removed.id.as_str()) {
+            return Err(format!(
+                "App {} cannot be in both apps and removed_apps",
+                removed.id
+            ));
+        }
     }
     Ok(())
 }
@@ -846,6 +1171,141 @@ mod tests {
                 validate_silent_arg(bad).is_err(),
                 "silent arg should be rejected: {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn validates_shelf_manifest_and_converts_to_community_app() {
+        let manifest = ShelfManifest {
+            schema_version: 1,
+            id: "my-tool".into(),
+            name: "MyTool".into(),
+            tagline: "Fast Windows utility".into(),
+            category: "Utilities".into(),
+            accent: "#58A6FF".into(),
+            icon: "assets/icon.png".into(),
+            homepage: Some("https://example.com".into()),
+            installer: ShelfManifestInstaller {
+                asset_patterns: vec!["*windows-x64-setup.exe".into()],
+                exclude_patterns: vec!["*arm64*".into()],
+                checksum_patterns: vec!["*.sha256".into()],
+                executable: "mytool.exe".into(),
+                install_kind: InstallKind::NsisInstaller,
+                silent_args: Some(vec!["/VERYSILENT".into()]),
+            },
+        };
+        let app = manifest.into_catalog_app("owner/my-tool", "owner").unwrap();
+        assert_eq!(app.id, "my-tool");
+        assert!(!app.user_added);
+        assert_eq!(
+            app.icon_url.as_deref(),
+            Some("https://raw.githubusercontent.com/owner/my-tool/HEAD/assets/icon.png")
+        );
+        assert!(validate_community_app(&app).is_ok());
+
+        for bad_icon in [
+            "/assets/icon.png",
+            "../icon.png",
+            "assets/../icon.png",
+            r"assets\icon.png",
+            "assets/icon.ico",
+            "assets/my icon.png",
+        ] {
+            assert!(
+                validate_relative_icon_path(bad_icon).is_err(),
+                "should reject icon path: {bad_icon:?}"
+            );
+        }
+
+        let mut portable_manifest = manifest.clone();
+        portable_manifest.installer.install_kind = InstallKind::PortableZip;
+        assert!(validate_shelf_manifest(&portable_manifest).is_err());
+
+        let mut empty_patterns = manifest;
+        empty_patterns.installer.asset_patterns.clear();
+        assert!(validate_shelf_manifest(&empty_patterns).is_err());
+    }
+
+    #[test]
+    fn validate_catalog_rejects_overlap_and_invalid_removed_apps() {
+        let app = CatalogApp {
+            id: "clip".into(),
+            name: "Clip".into(),
+            tagline: "Clipboard tool".into(),
+            author: "devDocs404".into(),
+            category: "Utilities".into(),
+            accent: "#D95136".into(),
+            icon_url: Some("https://example.com/clip.png".into()),
+            homepage: None,
+            source: AppSource::GithubRelease {
+                repo: "devDocs404/Clip".into(),
+                asset_patterns: vec!["*setup.exe".into()],
+                exclude_patterns: vec![],
+                checksum_patterns: vec![],
+                executable: Some("clip.exe".into()),
+                install_kind: InstallKind::NsisInstaller,
+                silent_args: None,
+            },
+            user_added: false,
+        };
+        let overlap = Catalog {
+            version: 1,
+            name: "Test".into(),
+            apps: vec![app.clone()],
+            removed_apps: vec![RemovedApp {
+                id: "clip".into(),
+                removed_at: "2026-12-25".into(),
+                reason: "Withdrawn".into(),
+                severity: RemovalSeverity::Delisted,
+            }],
+        };
+        assert!(validate_catalog(&overlap).is_err());
+
+        let missing_reason = Catalog {
+            version: 1,
+            name: "Test".into(),
+            apps: vec![],
+            removed_apps: vec![RemovedApp {
+                id: "old-app".into(),
+                removed_at: "2026-12-25".into(),
+                reason: "   ".into(),
+                severity: RemovalSeverity::Security,
+            }],
+        };
+        assert!(validate_catalog(&missing_reason).is_err());
+
+        let valid = Catalog {
+            version: 1,
+            name: "Test".into(),
+            apps: vec![app],
+            removed_apps: vec![RemovedApp {
+                id: "old-app".into(),
+                removed_at: "2026-12-25".into(),
+                reason: "Withdrawn by publisher".into(),
+                severity: RemovalSeverity::Delisted,
+            }],
+        };
+        assert!(validate_catalog(&valid).is_ok());
+    }
+
+    #[test]
+    fn theme_mode_defaults_to_system_and_round_trips() {
+        let legacy: ShelfConfig = serde_json::from_str(r#"{"enable_community_apps":true}"#).unwrap();
+        assert_eq!(legacy.theme_mode, ThemeMode::System);
+
+        for (mode, expected_json) in [
+            (ThemeMode::Light, "\"light\""),
+            (ThemeMode::Dark, "\"dark\""),
+            (ThemeMode::System, "\"system\""),
+        ] {
+            let cfg = ShelfConfig {
+                theme_mode: mode,
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&cfg).unwrap();
+            assert!(json.contains(&format!("\"theme_mode\":{expected_json}")));
+            let parsed: ShelfConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.theme_mode, mode);
         }
     }
 }

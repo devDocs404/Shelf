@@ -122,7 +122,13 @@ fn focus_existing_shelf_window() {
 }
 
 /// Applies Win11 DWM light/dark mode, caption, text, and subtle border colors.
-pub fn apply_dark_window_chrome(window: &gpui::Window, light: bool, p: suite_tokens::Palette) {
+pub fn apply_dark_window_chrome(
+    window: &gpui::Window,
+    light: bool,
+    bg: u32,
+    text: u32,
+    border: u32,
+) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
@@ -134,9 +140,9 @@ pub fn apply_dark_window_chrome(window: &gpui::Window, light: bool, p: suite_tok
     let hwnd = handle.hwnd.get() as HWND;
 
     let dark_mode: i32 = if light { 0 } else { 1 };
-    let caption = suite_tokens::to_colorref(p.bg);
-    let title_text = suite_tokens::to_colorref(p.text);
-    let border_color = suite_tokens::to_colorref(p.border);
+    let caption = suite_tokens::to_colorref(bg);
+    let title_text = suite_tokens::to_colorref(text);
+    let border_color = suite_tokens::to_colorref(border);
 
     // SAFETY: `hwnd` is a valid Win32 window handle and pointers match 4-byte attribute values.
     unsafe {

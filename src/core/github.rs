@@ -1,6 +1,6 @@
 use super::model::{
     AppSource, CatalogApp, InstallKind, ReadmeCacheEntry, ReleaseAsset, ReleaseInfo, RepoMetadata,
-    normalize_version_string, unix_now,
+    ShelfManifest, normalize_version_string, unix_now, validate_shelf_manifest,
 };
 use serde::Deserialize;
 use std::{
@@ -315,6 +315,165 @@ fn call_github_request(
     Ok((status, resp_etag, body))
 }
 
+/// Pre-filled GitHub URL to create a classic personal access token with `public_repo` scope.
+pub const GITHUB_CREATE_TOKEN_URL: &str =
+    "https://github.com/settings/tokens/new?scopes=public_repo&description=Shelf";
+
+/// Returned metadata when Shelf creates a GitHub issue via the API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedIssue {
+    pub number: u64,
+    pub html_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCreatedIssue {
+    number: u64,
+    html_url: String,
+}
+
+/// Validates inputs and builds the JSON payload for an in-app Community request issue.
+pub fn build_community_request_payload(
+    app_name: &str,
+    repo: &str,
+    notes: &str,
+) -> Result<serde_json::Value, String> {
+    let clean_name = app_name.trim();
+    if clean_name.is_empty() {
+        return Err("App name is required".into());
+    }
+    let slug = normalize_repo_slug(repo)?;
+    let repo_url = format!("https://github.com/{slug}");
+    let notes_text = if notes.trim().is_empty() {
+        "_No additional notes provided._".to_string()
+    } else {
+        notes.trim().to_string()
+    };
+    let body = format!(
+        "### App name\n{clean_name}\n\n### GitHub repository\n{repo_url}\n\n### Why should this app be added?\n{notes_text}"
+    );
+    Ok(serde_json::json!({
+        "title": format!("[Request]: {clean_name}"),
+        "body": body,
+        "labels": ["community-catalog", "app-request"]
+    }))
+}
+
+/// Posts a Community app request issue directly to `devDocs404/Shelf` using the user's GitHub token.
+pub fn create_community_app_request(
+    app_name: &str,
+    repo: &str,
+    notes: &str,
+    token: &str,
+) -> Result<CreatedIssue, String> {
+    let payload = build_community_request_payload(app_name, repo, notes)?;
+    post_shelf_issue(&payload, token)
+}
+
+/// Validates inputs and builds the JSON payload for an in-app Community takedown issue.
+pub fn build_community_takedown_payload(
+    app_id: &str,
+    app_name: &str,
+    repo: &str,
+    requester_role: &str,
+    reason: &str,
+    details: &str,
+) -> Result<serde_json::Value, String> {
+    let clean_id = app_id.trim();
+    if clean_id.is_empty() {
+        return Err("Catalog app ID is required".into());
+    }
+    let clean_name = app_name.trim();
+    if clean_name.is_empty() {
+        return Err("App name is required".into());
+    }
+    let slug = normalize_repo_slug(repo)?;
+    let repo_url = format!("https://github.com/{slug}");
+    let clean_role = requester_role.trim();
+    if clean_role.is_empty() {
+        return Err("Requester role is required".into());
+    }
+    let clean_reason = reason.trim();
+    if clean_reason.is_empty() {
+        return Err("Reason for takedown is required".into());
+    }
+    let clean_details = details.trim();
+    if clean_details.is_empty() {
+        return Err("Supporting details are required".into());
+    }
+    let body = format!(
+        "### Catalog app ID\n{clean_id}\n\n### GitHub repository\n{repo_url}\n\n### Requester role\n{clean_role}\n\n### Reason for takedown\n{clean_reason}\n\n### Supporting details\n{clean_details}"
+    );
+    Ok(serde_json::json!({
+        "title": format!("[Takedown]: {clean_name}"),
+        "body": body,
+        "labels": ["community-catalog", "takedown"]
+    }))
+}
+
+/// Posts a Community app takedown issue directly to `devDocs404/Shelf` using the user's GitHub token.
+pub fn create_community_takedown_request(
+    app_id: &str,
+    app_name: &str,
+    repo: &str,
+    requester_role: &str,
+    reason: &str,
+    details: &str,
+    token: &str,
+) -> Result<CreatedIssue, String> {
+    let payload =
+        build_community_takedown_payload(app_id, app_name, repo, requester_role, reason, details)?;
+    post_shelf_issue(&payload, token)
+}
+
+fn post_shelf_issue(payload: &serde_json::Value, token: &str) -> Result<CreatedIssue, String> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return Err(
+            "Add a GitHub token in Settings -> GitHub to submit requests from Shelf".into(),
+        );
+    }
+    let bytes = serde_json::to_vec(payload)
+        .map_err(|e| format!("Failed to encode request payload: {e}"))?;
+
+    let agent = build_api_agent();
+    let mut resp = agent
+        .post("https://api.github.com/repos/devDocs404/Shelf/issues")
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .header("Content-Type", "application/json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("Authorization", &format!("Bearer {tok}"))
+        .send(bytes.as_slice())
+        .map_err(|e| format!("GitHub request failed: {e}"))?;
+
+    let status = resp.status().as_u16();
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Failed to read GitHub response: {e}"))?;
+
+    if status == 201 {
+        let created: GhCreatedIssue = serde_json::from_str(&body)
+            .map_err(|e| format!("Failed to parse GitHub issue response: {e}"))?;
+        return Ok(CreatedIssue {
+            number: created.number,
+            html_url: created.html_url,
+        });
+    }
+    if status == 401 {
+        return Err(
+            "Your GitHub token is invalid or expired. Generate a new classic token with 'public_repo' checked.".into(),
+        );
+    }
+    if status == 403 {
+        return Err(
+            "Your GitHub token doesn't have permission to create issues here. Use a classic token with 'public_repo' checked.".into(),
+        );
+    }
+    Err(format_github_error(status, "devDocs404/Shelf", &body))
+}
+
 fn call_github_json(
     agent: &ureq::Agent,
     url: &str,
@@ -560,7 +719,84 @@ fn build_release_info(
     }
 }
 
+/// Fetches and validates a repository-root `shelf.json` manifest.
+///
+/// Uses `raw.githubusercontent.com/{slug}/HEAD/shelf.json` first (0 REST API quota) and falls back
+/// to the GitHub Contents API only when a token is present and raw returns 404 (e.g. private repos).
+/// Returns `Ok(None)` if no `shelf.json` exists, or `Err(...)` if `shelf.json` exists but is invalid.
+pub fn fetch_repo_manifest(
+    repo: &str,
+    token: Option<&str>,
+) -> Result<Option<ShelfManifest>, String> {
+    let agent = build_api_agent();
+    fetch_repo_manifest_with_agent(&agent, repo, token)
+}
+
+pub fn fetch_repo_manifest_with_agent(
+    agent: &ureq::Agent,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<Option<ShelfManifest>, String> {
+    let slug = normalize_repo_slug(repo)?;
+    let raw_url = format!("https://raw.githubusercontent.com/{slug}/HEAD/shelf.json");
+    let raw_res = agent.get(&raw_url).header("User-Agent", USER_AGENT).call();
+
+    match raw_res {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            if status == 200 {
+                let body = resp
+                    .body_mut()
+                    .read_to_string()
+                    .map_err(|e| format!("Failed reading shelf.json for {slug}: {e}"))?;
+                let manifest: ShelfManifest = serde_json::from_str(&body)
+                    .map_err(|e| format!("Invalid shelf.json in {slug}: {e}"))?;
+                validate_shelf_manifest(&manifest)?;
+                return Ok(Some(manifest));
+            }
+            if status != 404 {
+                return Err(format!(
+                    "Failed fetching shelf.json for {slug}: HTTP {status}"
+                ));
+            }
+        }
+        Err(err) => {
+            let has_token = token.is_some_and(|t| !t.trim().is_empty());
+            if !has_token {
+                return Err(format!("Failed reaching GitHub for shelf.json: {err}"));
+            }
+        }
+    }
+
+    let has_token = token.is_some_and(|t| !t.trim().is_empty());
+    if !has_token {
+        return Ok(None);
+    }
+
+    let api_url = format!("https://api.github.com/repos/{slug}/contents/shelf.json");
+    let (status, _, body) = call_github_request(
+        agent,
+        &api_url,
+        "application/vnd.github.raw+json",
+        None,
+        token,
+    )?;
+    if status == 404 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(format_github_error(status, &slug, &body));
+    }
+    let manifest: ShelfManifest = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid shelf.json in {slug}: {e}"))?;
+    validate_shelf_manifest(&manifest)?;
+    Ok(Some(manifest))
+}
+
 /// Probes any `owner/repo` on GitHub and returns a pre-filled `CatalogApp` draft, latest release, and repo stats.
+///
+/// If the repository publishes a valid root `shelf.json`, its metadata and installer patterns are
+/// used immediately (with `user_added = true` for the Personal App draft).
 pub fn probe_repo(
     input: &str,
     token: Option<&str>,
@@ -576,44 +812,52 @@ pub fn probe_repo(
     let gh_repo: GhRepo = serde_json::from_str(&body)
         .map_err(|e| format!("Failed to parse GitHub repository metadata: {e}"))?;
 
-    let id = super::model::make_safe_app_id(&gh_repo.name);
+    let app = match fetch_repo_manifest_with_agent(&agent, &gh_repo.full_name, token) {
+        Ok(Some(manifest)) => {
+            let mut from_manifest =
+                manifest.into_catalog_app(&gh_repo.full_name, &gh_repo.owner.login)?;
+            from_manifest.user_added = true;
+            from_manifest
+        }
+        _ => {
+            let id = super::model::make_safe_app_id(&gh_repo.name);
+            let source = AppSource::GithubRelease {
+                repo: gh_repo.full_name.clone(),
+                asset_patterns: Vec::new(),
+                exclude_patterns: Vec::new(),
+                checksum_patterns: vec!["*.sha256".into(), "*checksum*".into()],
+                executable: None,
+                install_kind: InstallKind::Auto,
+                silent_args: None,
+            };
+            let homepage = gh_repo
+                .homepage
+                .clone()
+                .filter(|h| !h.trim().is_empty())
+                .or_else(|| Some(gh_repo.html_url.clone()));
 
-    let source = AppSource::GithubRelease {
-        repo: gh_repo.full_name.clone(),
-        asset_patterns: Vec::new(),
-        exclude_patterns: Vec::new(),
-        checksum_patterns: vec!["*.sha256".into(), "*checksum*".into()],
-        executable: None,
-        install_kind: InstallKind::Auto,
-        silent_args: None,
+            CatalogApp {
+                id,
+                name: gh_repo.name.clone(),
+                tagline: gh_repo
+                    .description
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| "GitHub release application".into()),
+                author: gh_repo.owner.login.clone(),
+                category: "Utilities".into(),
+                accent: "#58A6FF".into(),
+                icon_url: discover_repo_icon_url(&gh_repo.full_name),
+                homepage,
+                source,
+                user_added: true,
+            }
+        }
     };
 
-    let release = fetch_latest_release_with_agent(&agent, &source, None, token)
+    let release = fetch_latest_release_with_agent(&agent, &app.source, None, token)
         .ok()
         .map(ReleaseFetchOutcome::into_info);
-
-    let homepage = gh_repo
-        .homepage
-        .clone()
-        .filter(|h| !h.trim().is_empty())
-        .or_else(|| Some(gh_repo.html_url.clone()));
-
-    let app = CatalogApp {
-        id,
-        name: gh_repo.name.clone(),
-        tagline: gh_repo
-            .description
-            .clone()
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| "GitHub release application".into()),
-        author: gh_repo.owner.login.clone(),
-        category: "Utilities".into(),
-        accent: "#58A6FF".into(),
-        icon_url: discover_repo_icon_url(&gh_repo.full_name),
-        homepage,
-        source,
-        user_added: true,
-    };
 
     let meta = build_repo_metadata(&slug, gh_repo, etag);
     Ok((app, release, meta))
@@ -799,26 +1043,53 @@ fn matches_exact_arch_token(lower: &str, arch: &str) -> bool {
 }
 
 fn infer_kind(lower: &str, configured: InstallKind) -> Option<InstallKind> {
-    if lower.ends_with(".msi") {
-        return Some(InstallKind::MsiInstaller);
-    }
-    if lower.ends_with(".zip") {
-        return Some(InstallKind::PortableZip);
-    }
-    if lower.ends_with(".exe") {
-        return match configured {
-            InstallKind::NsisInstaller => Some(InstallKind::NsisInstaller),
-            InstallKind::PortableExe => Some(InstallKind::PortableExe),
-            _ => {
+    match configured {
+        InstallKind::NsisInstaller => {
+            if lower.ends_with(".exe") {
+                Some(InstallKind::NsisInstaller)
+            } else if lower.ends_with(".msi") {
+                Some(InstallKind::MsiInstaller)
+            } else {
+                None
+            }
+        }
+        InstallKind::MsiInstaller => {
+            if lower.ends_with(".msi") {
+                Some(InstallKind::MsiInstaller)
+            } else {
+                None
+            }
+        }
+        InstallKind::PortableZip => {
+            if lower.ends_with(".zip") {
+                Some(InstallKind::PortableZip)
+            } else {
+                None
+            }
+        }
+        InstallKind::PortableExe => {
+            if lower.ends_with(".exe") {
+                Some(InstallKind::PortableExe)
+            } else {
+                None
+            }
+        }
+        InstallKind::Auto => {
+            if lower.ends_with(".msi") {
+                Some(InstallKind::MsiInstaller)
+            } else if lower.ends_with(".zip") {
+                Some(InstallKind::PortableZip)
+            } else if lower.ends_with(".exe") {
                 if lower.contains("setup") || lower.contains("installer") {
                     Some(InstallKind::NsisInstaller)
                 } else {
                     Some(InstallKind::PortableExe)
                 }
+            } else {
+                None
             }
-        };
+        }
     }
-    None
 }
 
 /// Finds a companion checksum asset (`.sha256` or `checksums` manifest) for the selected binary.
@@ -1806,5 +2077,165 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
         assert!(decoded.width() <= 96 && decoded.height() <= 96);
 
         assert!(decode_and_resize_icon_with_limits(&raw, 64, MAX_ICON_DECODE_BYTES).is_err());
+    }
+
+    #[test]
+    fn infer_kind_enforces_configured_installer_family() {
+        let assets = vec![
+            asset("MyApp-1.0-windows-x86_64.zip"),
+            asset("MyApp-1.0-windows-x86_64-setup.exe"),
+            asset("MyApp-1.0-x64.msi"),
+        ];
+
+        let nsis_src = AppSource::GithubRelease {
+            repo: "owner/myapp".into(),
+            asset_patterns: vec!["*windows*x86_64*.zip".into(), "*setup.exe".into()],
+            exclude_patterns: vec![],
+            checksum_patterns: vec![],
+            executable: Some("myapp.exe".into()),
+            install_kind: InstallKind::NsisInstaller,
+            silent_args: None,
+        };
+        let (picked, kind) = select_best_windows_asset(&assets, &nsis_src, "x86_64");
+        assert_eq!(picked.unwrap().name, "MyApp-1.0-windows-x86_64-setup.exe");
+        assert_eq!(kind, InstallKind::NsisInstaller);
+
+        let msi_src = AppSource::GithubRelease {
+            repo: "owner/myapp".into(),
+            asset_patterns: vec!["*.msi".into()],
+            exclude_patterns: vec![],
+            checksum_patterns: vec![],
+            executable: Some("myapp.exe".into()),
+            install_kind: InstallKind::MsiInstaller,
+            silent_args: None,
+        };
+        let (picked_msi, kind_msi) = select_best_windows_asset(&assets, &msi_src, "x86_64");
+        assert_eq!(picked_msi.unwrap().name, "MyApp-1.0-x64.msi");
+        assert_eq!(kind_msi, InstallKind::MsiInstaller);
+
+        let msi_rejects_exe = select_best_windows_asset(
+            &[asset("MyApp-1.0-windows-x86_64-setup.exe")],
+            &msi_src,
+            "x86_64",
+        );
+        assert!(msi_rejects_exe.0.is_none());
+
+        assert_eq!(
+            infer_kind("app-x64.zip", InstallKind::NsisInstaller),
+            None
+        );
+        assert_eq!(
+            infer_kind("app-x64.zip", InstallKind::Auto),
+            Some(InstallKind::PortableZip)
+        );
+    }
+
+    #[test]
+    fn shelf_manifest_deserializes_and_converts() {
+        let raw = r##"{
+            "schema_version": 1,
+            "id": "demo-app",
+            "name": "Demo App",
+            "tagline": "Fast demo app",
+            "category": "Utilities",
+            "accent": "#58A6FF",
+            "icon": "assets/icon.png",
+            "installer": {
+                "asset_patterns": ["DemoApp-*-setup.exe"],
+                "exclude_patterns": ["*arm64*"],
+                "checksum_patterns": ["*.sha256"],
+                "executable": "demo.exe",
+                "install_kind": "nsis_installer",
+                "silent_args": ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+            }
+        }"##;
+        let manifest: ShelfManifest = serde_json::from_str(raw).unwrap();
+        let app = manifest.into_catalog_app("acme/demo-app", "acme").unwrap();
+        assert_eq!(app.id, "demo-app");
+        assert_eq!(app.homepage.as_deref(), Some("https://github.com/acme/demo-app"));
+        assert_eq!(
+            app.icon_url.as_deref(),
+            Some("https://raw.githubusercontent.com/acme/demo-app/HEAD/assets/icon.png")
+        );
+    }
+
+    #[test]
+    fn build_community_request_payload_formats_and_validates() {
+        let payload = super::build_community_request_payload(
+            "LocalSend",
+            "https://github.com/localsend/localsend.git",
+            "Great cross-device sharing app",
+        )
+        .unwrap();
+        assert_eq!(payload["title"], "[Request]: LocalSend");
+        assert_eq!(
+            payload["labels"],
+            serde_json::json!(["community-catalog", "app-request"])
+        );
+        let body = payload["body"].as_str().unwrap();
+        assert!(body.contains("LocalSend"));
+        assert!(body.contains("https://github.com/localsend/localsend"));
+        assert!(body.contains("Great cross-device sharing app"));
+
+        assert!(super::build_community_request_payload("   ", "a/b", "").is_err());
+        assert!(super::build_community_request_payload("App", "not-a-repo", "").is_err());
+    }
+
+    #[test]
+    fn build_community_takedown_payload_formats_and_validates() {
+        let payload = super::build_community_takedown_payload(
+            "localsend",
+            "LocalSend",
+            "https://github.com/localsend/localsend.git",
+            "Publisher / Repository owner",
+            "Publisher withdrawal",
+            "App is moving to a new maintainer.",
+        )
+        .unwrap();
+        assert_eq!(payload["title"], "[Takedown]: LocalSend");
+        assert_eq!(
+            payload["labels"],
+            serde_json::json!(["community-catalog", "takedown"])
+        );
+        let body = payload["body"].as_str().unwrap();
+        assert!(body.contains("localsend"));
+        assert!(body.contains("https://github.com/localsend/localsend"));
+        assert!(body.contains("Publisher / Repository owner"));
+        assert!(body.contains("Publisher withdrawal"));
+        assert!(body.contains("App is moving to a new maintainer."));
+
+        assert!(
+            super::build_community_takedown_payload(
+                "",
+                "LocalSend",
+                "a/b",
+                "Community member",
+                "Security / Malware",
+                "details",
+            )
+            .is_err()
+        );
+        assert!(
+            super::build_community_takedown_payload(
+                "id",
+                "LocalSend",
+                "a/b",
+                "Community member",
+                "Security / Malware",
+                "   ",
+            )
+            .is_err()
+        );
+        assert!(
+            super::build_community_takedown_payload(
+                "id",
+                "LocalSend",
+                "not-a-repo",
+                "Community member",
+                "Security / Malware",
+                "details",
+            )
+            .is_err()
+        );
     }
 }

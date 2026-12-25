@@ -1,12 +1,12 @@
 use super::{
     card, modals,
     theme::{
-        ACCENT_STEEL, BG_CARD, BG_DEEPEST, BG_PAGE, BG_RAISED, BG_RAISED_ACTIVE, BG_RAISED_HOVER,
-        FONT_MONO, FONT_UI, PRIMARY_BTN_ACTIVE, PRIMARY_BTN_BG, PRIMARY_BTN_HOVER,
-        PRIMARY_BTN_TEXT, SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, ShelfAssets, TEXT_MUTED,
-        TEXT_PRIMARY, TEXT_SECONDARY, active_palette, c, c_alpha, configure_gpui_theme,
-        floating_shadow, hairline_default, hairline_hover, is_light, keycap, parse_hex_rgb,
-        refresh_system_theme, svg_icon, top_highlight_shadow,
+        BG_CANVAS, BG_SURFACE_SOFT, BG_SURFACE_STRONG, FONT_MONO, FONT_UI, INK_BTN_BG,
+        INK_BTN_TEXT, ON_PRIMARY, PRIMARY, PRIMARY_ACTIVE, RADIUS_FULL, RADIUS_MD, RADIUS_SM,
+        SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, ShelfAssets, TEXT_INK, TEXT_MUTED,
+        WIN_CLOSE_ACTIVE, WIN_CLOSE_HOVER, active_palette, apply_theme_mode, c, c_alpha,
+        configure_gpui_theme, elevation_shadow, hairline_default, hairline_soft, is_light,
+        parse_hex_rgb, svg_icon,
     },
 };
 use flume::{Receiver, Sender};
@@ -14,6 +14,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Root,
     input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
 };
 use shelf::{
     core::{
@@ -21,9 +22,10 @@ use shelf::{
         github, installer,
         model::{
             AppSource, AppStatus, Catalog, CatalogApp, InstallKind, InstalledApp, ReadmeCacheEntry,
-            ReleaseCache, ReleaseInfo, RepoCache, RepoMetadata, ShelfConfig, ShelfState, TaskPhase,
-            TaskProgress, compute_app_status, format_bytes, is_update_available, is_valid_app_id,
-            normalize_repo_slug, sanitize_path_label, unix_now,
+            ReleaseCache, ReleaseInfo, RemovalSeverity, RemovedApp, RepoCache, RepoMetadata,
+            ShelfConfig, ShelfState, TaskPhase, TaskProgress, ThemeMode, compute_app_status,
+            format_bytes, is_update_available, is_valid_app_id, normalize_repo_slug,
+            sanitize_path_label, unix_now,
         },
         self_update,
         storage::{self, StoragePaths},
@@ -43,11 +45,25 @@ use std::{
 const MAX_CONCURRENT_NET_WORKERS: usize = 4;
 const THEME_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
-actions!(shelf, [FocusSearch, EscapeAction, RefreshAll]);
+actions!(
+    shelf,
+    [
+        FocusSearch,
+        EscapeAction,
+        RefreshAll,
+        OpenAddApp,
+        OpenSettings,
+        OpenHelp,
+        SwitchTabApps,
+        SwitchTabInstalled,
+        SwitchTabUpdates,
+    ]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Apps,
+    Installed,
     Updates,
 }
 
@@ -59,17 +75,73 @@ pub enum SourceFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusFilter {
-    All,
-    Installed,
-    Updates,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailsTab {
     Overview,
     ReleaseNotes,
     Packages,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    Catalog,
+    GitHub,
+    Storage,
+    Shortcuts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpSection {
+    CatalogWorkflow,
+    CatalogStandards,
+    CatalogTiers,
+    GitHubAccess,
+    PrivacyPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpWorkflowKind {
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpWorkflowScope {
+    SelfApps,
+    Community,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelpState {
+    pub section: HelpSection,
+    pub workflow_kind: HelpWorkflowKind,
+    pub workflow_scope: HelpWorkflowScope,
+}
+
+#[derive(Clone)]
+pub struct TakedownDraft {
+    pub app_id: String,
+    pub app_name: String,
+    pub repo: String,
+    pub requester_role: &'static str,
+    pub reason: &'static str,
+    pub details_input: Entity<InputState>,
+    pub inline_token_input: Entity<InputState>,
+    pub show_inline_token_editor: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddModalTab {
+    Personal,
+    RequestCommunity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddDetailsSubtab {
+    Basic,
+    Packaging,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,14 +152,6 @@ pub enum SortBy {
 }
 
 impl SortBy {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Name => Self::Status,
-            Self::Status => Self::Category,
-            Self::Category => Self::Name,
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
@@ -112,28 +176,40 @@ pub enum WinCtrlAction {
 
 #[derive(Clone)]
 pub struct AddAppDraft {
+    pub active_tab: AddModalTab,
+    pub details_subtab: AddDetailsSubtab,
     pub editing_app_id: Option<String>,
     pub repo_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
     pub tagline_input: Entity<InputState>,
-    pub category_input: Entity<InputState>,
+    pub category: String,
+    pub category_menu_open: bool,
     pub icon_url_input: Entity<InputState>,
     pub asset_pattern_input: Entity<InputState>,
     pub executable_input: Entity<InputState>,
+    pub request_name_input: Entity<InputState>,
+    pub request_repo_input: Entity<InputState>,
+    pub request_notes_input: Entity<InputState>,
+    pub inline_token_input: Entity<InputState>,
+    pub show_inline_token_editor: bool,
     pub install_kind: InstallKind,
-    pub show_advanced: bool,
     pub accent: String,
     pub probing: bool,
     pub probe_error: Option<String>,
     pub probed_app: Option<CatalogApp>,
     pub probed_release: Option<ReleaseInfo>,
     pub probed_meta: Option<RepoMetadata>,
+    pub probed_from_manifest: bool,
+    pub submitting_request: bool,
+    pub request_error: Option<String>,
     pub last_auto_name: String,
     pub last_auto_tagline: String,
     pub last_auto_icon: String,
 }
 
 pub struct SettingsDraft {
+    pub active_section: SettingsSection,
+    pub theme_mode: ThemeMode,
     pub catalog_url_input: Entity<InputState>,
     pub apps_dir_input: Entity<InputState>,
     pub token_input: Entity<InputState>,
@@ -141,9 +217,9 @@ pub struct SettingsDraft {
     pub enable_community_apps: bool,
     pub check_on_startup: bool,
     pub create_shortcuts: bool,
-    pub show_advanced: bool,
     pub token_configured: bool,
     pub clear_token_requested: bool,
+    pub editing_token: bool,
 }
 
 pub enum ModalState {
@@ -151,6 +227,8 @@ pub enum ModalState {
     Details(String),
     AddApp(Box<AddAppDraft>),
     Settings(SettingsDraft),
+    Help(HelpState),
+    Takedown(Box<TakedownDraft>),
     ConfirmUninstall(String),
     ConfirmRemovePersonal(String),
 }
@@ -202,6 +280,9 @@ pub enum WorkerEvent {
         result: Result<(), String>,
     },
     RepoProbed(Box<ProbeOutcome>),
+    CommunityRequestSubmitted(Result<github::CreatedIssue, String>),
+    CommunityTakedownSubmitted(Result<github::CreatedIssue, String>),
+    DismissToast(u64),
     ShelfUpdateChecked(Result<Option<ReleaseInfo>, String>),
     ShelfSelfUpdateProgress(TaskProgress),
     ShelfSelfUpdateFinished(Result<(), String>),
@@ -215,6 +296,7 @@ pub enum WorkerEvent {
 
 #[derive(Clone)]
 pub struct Toast {
+    pub id: u64,
     pub message: String,
     pub is_error: bool,
 }
@@ -245,7 +327,6 @@ pub struct ShelfApp {
 
     pub tab: Tab,
     pub source_filter: SourceFilter,
-    pub status_filter: StatusFilter,
     pub category_filter: Option<String>,
     pub sort_by: SortBy,
     pub view_mode: ViewMode,
@@ -255,6 +336,10 @@ pub struct ShelfApp {
     pub focus_handle: FocusHandle,
 
     pub open_menu_app: Option<String>,
+    pub source_menu_open: bool,
+    pub sort_menu_open: bool,
+    pub details_menu_open: bool,
+    pub launching_apps: BTreeSet<String>,
     pub modal: ModalState,
     pub uninstall_preview_bytes: Option<(String, u64)>,
     pub pending_remove_after_uninstall: BTreeSet<String>,
@@ -264,6 +349,7 @@ pub struct ShelfApp {
     pub shelf_update: Option<ReleaseInfo>,
     pub shelf_updating: Option<TaskProgress>,
     pub toast: Option<Toast>,
+    pub next_toast_id: u64,
 
     pub tx: Sender<WorkerEvent>,
     chrome_applied: bool,
@@ -276,12 +362,19 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
 
     Application::new().with_assets(ShelfAssets).run(move |cx| {
         gpui_component::init(cx);
-        configure_gpui_theme(cx);
+        configure_gpui_theme(cx, ThemeMode::System);
 
         cx.bind_keys([
             KeyBinding::new("ctrl-k", FocusSearch, Some("ShelfRoot")),
             KeyBinding::new("escape", EscapeAction, Some("ShelfRoot")),
             KeyBinding::new("f5", RefreshAll, Some("ShelfRoot")),
+            KeyBinding::new("ctrl-r", RefreshAll, Some("ShelfRoot")),
+            KeyBinding::new("ctrl-n", OpenAddApp, Some("ShelfRoot")),
+            KeyBinding::new("ctrl-,", OpenSettings, Some("ShelfRoot")),
+            KeyBinding::new("f1", OpenHelp, Some("ShelfRoot")),
+            KeyBinding::new("ctrl-1", SwitchTabApps, Some("ShelfRoot")),
+            KeyBinding::new("ctrl-2", SwitchTabInstalled, Some("ShelfRoot")),
+            KeyBinding::new("ctrl-3", SwitchTabUpdates, Some("ShelfRoot")),
         ]);
 
         cx.on_window_closed(|cx| {
@@ -347,13 +440,14 @@ impl ShelfApp {
             version: 1,
             name: "Community".into(),
             apps: Vec::new(),
+            removed_apps: Vec::new(),
         });
         let remote_catalog = storage::load_cached_remote_catalog(&paths);
 
         let mut cached_icons = BTreeMap::new();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search")
+                .placeholder("Search apps...")
                 .clean_on_escape()
         });
         cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
@@ -390,7 +484,6 @@ impl ShelfApp {
             managed_disk_bytes: 0,
             tab: Tab::Apps,
             source_filter: SourceFilter::All,
-            status_filter: StatusFilter::All,
             category_filter: None,
             sort_by: SortBy::Name,
             view_mode: ViewMode::Grid,
@@ -398,6 +491,10 @@ impl ShelfApp {
             search_input,
             focus_handle: cx.focus_handle(),
             open_menu_app: None,
+            source_menu_open: false,
+            sort_menu_open: false,
+            details_menu_open: false,
+            launching_apps: BTreeSet::new(),
             modal: ModalState::None,
             uninstall_preview_bytes: None,
             pending_remove_after_uninstall: BTreeSet::new(),
@@ -407,6 +504,7 @@ impl ShelfApp {
             shelf_update: None,
             shelf_updating: None,
             toast: None,
+            next_toast_id: 0,
             tx,
             chrome_applied: false,
             last_theme_check: None,
@@ -452,6 +550,11 @@ impl ShelfApp {
         if !startup_warnings.is_empty() {
             app.set_toast(startup_warnings.join(" · "), true);
         }
+
+        configure_gpui_theme(cx, app.config.theme_mode);
+        let p = active_palette();
+        platform::apply_dark_window_chrome(window, is_light(), p.canvas, p.ink, p.hairline_soft);
+        app.chrome_applied = true;
 
         app.spawn_disk_usage_refresh();
         app.spawn_icon_fetches();
@@ -648,19 +751,30 @@ impl ShelfApp {
                 }
             }
             WorkerEvent::RepoProbed(res) => {
-                let (name_inp, tag_inp, icon_inp, prev_auto_name, prev_auto_tag, prev_auto_icon) =
-                    match &self.modal {
-                        ModalState::AddApp(d) => (
-                            d.name_input.clone(),
-                            d.tagline_input.clone(),
-                            d.icon_url_input.clone(),
-                            d.last_auto_name.clone(),
-                            d.last_auto_tagline.clone(),
-                            d.last_auto_icon.clone(),
-                        ),
-                        _ => return,
-                    };
+                let (
+                    name_inp,
+                    tag_inp,
+                    icon_inp,
+                    asset_inp,
+                    exe_inp,
+                    prev_auto_name,
+                    prev_auto_tag,
+                    prev_auto_icon,
+                ) = match &self.modal {
+                    ModalState::AddApp(d) => (
+                        d.name_input.clone(),
+                        d.tagline_input.clone(),
+                        d.icon_url_input.clone(),
+                        d.asset_pattern_input.clone(),
+                        d.executable_input.clone(),
+                        d.last_auto_name.clone(),
+                        d.last_auto_tagline.clone(),
+                        d.last_auto_icon.clone(),
+                    ),
+                    _ => return,
+                };
                 let mut next_autos = None;
+                let mut manifest_fields: Option<(String, String, InstallKind)> = None;
                 if let Ok((app, _, _)) = res.as_ref() {
                     let cur_name = name_inp.read(cx).value().trim().to_string();
                     let cur_tag = tag_inp.read(cx).value().trim().to_string();
@@ -678,6 +792,25 @@ impl ShelfApp {
                     if cur_icon.is_empty() || cur_icon == prev_auto_icon {
                         icon_inp.update(cx, |s, cx| s.set_value(new_icon.clone(), window, cx));
                     }
+
+                    let AppSource::GithubRelease {
+                        asset_patterns,
+                        executable,
+                        install_kind,
+                        ..
+                    } = &app.source;
+                    let has_manifest = install_kind.is_setup_installer()
+                        && !asset_patterns.is_empty()
+                        && executable.is_some();
+                    if has_manifest {
+                        let new_cat = app.category.clone();
+                        let new_assets = asset_patterns.join(", ");
+                        let new_exe = executable.clone().unwrap_or_default();
+                        asset_inp.update(cx, |s, cx| s.set_value(new_assets, window, cx));
+                        exe_inp.update(cx, |s, cx| s.set_value(new_exe, window, cx));
+                        manifest_fields = Some((new_cat, app.accent.clone(), *install_kind));
+                    }
+
                     next_autos = Some((new_name, new_tag, new_icon));
                 }
                 if let ModalState::AddApp(draft) = &mut self.modal {
@@ -689,13 +822,66 @@ impl ShelfApp {
                                 draft.last_auto_tagline = t;
                                 draft.last_auto_icon = i;
                             }
+                            if let Some((cat, accent, kind)) = manifest_fields {
+                                draft.category = cat;
+                                draft.accent = accent;
+                                draft.install_kind = kind;
+                                draft.probed_from_manifest = true;
+                            } else {
+                                draft.probed_from_manifest = false;
+                            }
+                            let asset_missing = release
+                                .as_ref()
+                                .and_then(|r| r.selected_asset.as_ref())
+                                .is_none();
+                            if asset_missing {
+                                draft.details_subtab = AddDetailsSubtab::Packaging;
+                            }
                             draft.probe_error = None;
                             draft.probed_app = Some(app);
                             draft.probed_release = release;
                             draft.probed_meta = Some(meta);
                         }
-                        Err(err) => draft.probe_error = Some(err),
+                        Err(err) => {
+                            draft.probed_from_manifest = false;
+                            draft.probe_error = Some(err);
+                        }
                     }
+                }
+            }
+            WorkerEvent::CommunityRequestSubmitted(res) => match res {
+                Ok(issue) => {
+                    self.modal = ModalState::None;
+                    window.focus(&self.focus_handle);
+                    self.set_toast(format!("Request submitted! Issue #{}", issue.number), false);
+                }
+                Err(err) => {
+                    if let ModalState::AddApp(draft) = &mut self.modal {
+                        draft.submitting_request = false;
+                        draft.request_error = Some(err);
+                    } else {
+                        self.set_toast(err, true);
+                    }
+                }
+            },
+            WorkerEvent::CommunityTakedownSubmitted(res) => match res {
+                Ok(issue) => {
+                    self.modal = ModalState::None;
+                    window.focus(&self.focus_handle);
+                    self.set_toast(format!("Takedown submitted! Issue #{}", issue.number), false);
+                }
+                Err(err) => {
+                    if let ModalState::Takedown(draft) = &mut self.modal {
+                        draft.submitting = false;
+                        draft.error = Some(err);
+                    } else {
+                        self.set_toast(err, true);
+                    }
+                }
+            },
+            WorkerEvent::DismissToast(id) => {
+                if self.toast.as_ref().is_some_and(|t| t.id == id) {
+                    self.toast = None;
                 }
             }
             WorkerEvent::ShelfUpdateChecked(res) => match res {
@@ -748,9 +934,18 @@ impl ShelfApp {
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.next_toast_id = self.next_toast_id.wrapping_add(1);
+        let id = self.next_toast_id;
         self.toast = Some(Toast {
+            id,
             message: msg.into(),
             is_error,
+        });
+        let tx = self.tx.clone();
+        let delay = Duration::from_millis(if is_error { 5500 } else { 3500 });
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let _ = tx.send(WorkerEvent::DismissToast(id));
         });
     }
 
@@ -777,8 +972,28 @@ impl ShelfApp {
         }
     }
 
+    pub fn apply_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+        configure_gpui_theme(cx, mode);
+        let p = active_palette();
+        platform::apply_dark_window_chrome(window, is_light(), p.canvas, p.ink, p.hairline_soft);
+        self.chrome_applied = true;
+    }
+
+    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_settings = matches!(self.modal, ModalState::Settings(_));
+        self.details_menu_open = false;
+        self.modal = ModalState::None;
+        window.focus(&self.focus_handle);
+        if was_settings {
+            self.apply_theme(self.config.theme_mode, window, cx);
+        }
+    }
+
     pub fn open_details_modal(&mut self, app_id: String) {
         self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        self.details_menu_open = false;
         self.details_tab = DetailsTab::Overview;
         self.modal = ModalState::Details(app_id.clone());
         self.ensure_release_notes_cached(&app_id);
@@ -821,6 +1036,8 @@ impl ShelfApp {
 
     pub fn open_uninstall_modal(&mut self, app_id: String) {
         self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
         self.uninstall_preview_bytes = None;
 
         if let Some(inst) = self.state.installed.get(&app_id)
@@ -840,6 +1057,8 @@ impl ShelfApp {
     }
 
     pub fn toggle_card_menu(&mut self, app_id: String) {
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
         if self.open_menu_app.as_deref() == Some(app_id.as_str()) {
             self.open_menu_app = None;
         } else {
@@ -852,7 +1071,14 @@ impl ShelfApp {
             .iter()
             .find(|a| a.id == id)
             .map(|a| a.name.clone())
+            .or_else(|| self.state.installed.get(id).and_then(|i| i.name.clone()))
             .unwrap_or_else(|| id.to_string())
+    }
+
+    pub fn orphaned_installed_apps(&self) -> Vec<(InstalledApp, Option<RemovedApp>)> {
+        let removed =
+            catalog::active_removed_apps(&self.base_catalog, self.remote_catalog.as_ref());
+        catalog::orphaned_installed_apps(&self.apps, &self.state.installed, &removed)
     }
 
     pub fn app_accent(&self, app: &CatalogApp) -> Rgba {
@@ -956,6 +1182,8 @@ impl ShelfApp {
     }
 
     pub fn start_check_all_updates_impl(&mut self, force: bool, sync_remote: bool) {
+        let removed_apps =
+            catalog::active_removed_apps(&self.base_catalog, self.remote_catalog.as_ref());
         let plan = plan_refresh_work(
             force,
             sync_remote,
@@ -963,6 +1191,7 @@ impl ShelfApp {
             self.syncing_catalog,
             self.checking_updates,
             &self.apps,
+            &removed_apps,
             &self.release_cache,
             &self.repo_cache,
             unix_now(),
@@ -1185,14 +1414,30 @@ impl ShelfApp {
         });
     }
 
-    pub fn launch_app(&mut self, app_id: &str) {
+    pub fn launch_app(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(installed) = self.state.installed.get(app_id) else {
             return;
         };
-        if let Err(err) =
-            platform::launch_executable(&installed.executable_path, &installed.install_dir)
-        {
-            self.set_toast(err, true);
+        let app_name = self.app_name(app_id);
+        match platform::launch_executable(&installed.executable_path, &installed.install_dir) {
+            Ok(_) => {
+                let id_owned = app_id.to_string();
+                self.launching_apps.insert(id_owned.clone());
+                self.set_toast(format!("Opening {app_name}..."), false);
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1600))
+                        .await;
+                    let _ = this.update_in(cx, |app, _, cx| {
+                        app.launching_apps.remove(&id_owned);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.set_toast(err, true);
+            }
         }
     }
 
@@ -1238,6 +1483,8 @@ impl ShelfApp {
 
     pub fn open_remove_personal_modal(&mut self, app_id: String) {
         self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
         if self.active_jobs.contains_key(&app_id) {
             self.set_toast(
                 "Cannot remove an app while an operation is in progress",
@@ -1425,6 +1672,228 @@ impl ShelfApp {
         }
     }
 
+    pub fn save_inline_github_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tok = match &self.modal {
+            ModalState::AddApp(d) => d.inline_token_input.read(cx).value().trim().to_string(),
+            ModalState::Takedown(d) => d.inline_token_input.read(cx).value().trim().to_string(),
+            _ => return,
+        };
+        if tok.is_empty() {
+            match &mut self.modal {
+                ModalState::AddApp(d) => {
+                    d.request_error = Some("Paste a GitHub token before saving.".into());
+                }
+                ModalState::Takedown(d) => {
+                    d.error = Some("Paste a GitHub token before saving.".into());
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        if let Err(err) = storage::save_github_token(&self.paths, Some(&tok)) {
+            match &mut self.modal {
+                ModalState::AddApp(d) => d.request_error = Some(err),
+                ModalState::Takedown(d) => d.error = Some(err),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        self.config.github_token = Some(tok);
+        match &mut self.modal {
+            ModalState::AddApp(d) => {
+                d.inline_token_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                d.show_inline_token_editor = false;
+                d.request_error = None;
+            }
+            ModalState::Takedown(d) => {
+                d.inline_token_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                d.show_inline_token_editor = false;
+                d.error = None;
+                d.details_input.update(cx, |inp, cx| inp.focus(window, cx));
+            }
+            _ => {}
+        }
+        self.set_toast("GitHub token saved securely", false);
+        cx.notify();
+    }
+
+    pub fn trigger_in_app_community_request(&mut self, cx: &mut Context<Self>) {
+        let (name, repo, notes) = match &self.modal {
+            ModalState::AddApp(d) => {
+                if d.submitting_request {
+                    return;
+                }
+                (
+                    d.request_name_input.read(cx).value().to_string(),
+                    d.request_repo_input.read(cx).value().to_string(),
+                    d.request_notes_input.read(cx).value().to_string(),
+                )
+            }
+            _ => return,
+        };
+        let Some(token) = self
+            .config
+            .github_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+        else {
+            if let ModalState::AddApp(d) = &mut self.modal {
+                d.request_error = Some(
+                    "Add a GitHub token in Settings -> GitHub to submit requests from Shelf."
+                        .into(),
+                );
+            }
+            cx.notify();
+            return;
+        };
+        if let ModalState::AddApp(d) = &mut self.modal {
+            d.submitting_request = true;
+            d.request_error = None;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = github::create_community_app_request(&name, &repo, &notes, &token);
+            let _ = tx.send(WorkerEvent::CommunityRequestSubmitted(res));
+        });
+        cx.notify();
+    }
+
+    pub fn open_takedown_modal(
+        &mut self,
+        app_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() else {
+            return;
+        };
+        self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        self.details_menu_open = false;
+
+        let details_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Explain the issue or include link to upstream notice / advisory")
+        });
+        let inline_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste classic token (ghp_...)")
+        });
+        for inp in [&details_input, &inline_token_input] {
+            cx.subscribe_in(inp, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        let has_token = self
+            .config
+            .github_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        if has_token {
+            details_input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            inline_token_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+
+        self.modal = ModalState::Takedown(Box::new(TakedownDraft {
+            app_id: app.id,
+            app_name: app.name,
+            repo: app.source.repo().to_string(),
+            requester_role: "Community member",
+            reason: "Publisher withdrawal",
+            details_input,
+            inline_token_input,
+            show_inline_token_editor: false,
+            submitting: false,
+            error: None,
+        }));
+    }
+
+    pub fn trigger_in_app_takedown(&mut self, cx: &mut Context<Self>) {
+        let (app_id, app_name, repo, role, reason, details) = match &self.modal {
+            ModalState::Takedown(d) => {
+                if d.submitting {
+                    return;
+                }
+                (
+                    d.app_id.clone(),
+                    d.app_name.clone(),
+                    d.repo.clone(),
+                    d.requester_role,
+                    d.reason,
+                    d.details_input.read(cx).value().to_string(),
+                )
+            }
+            _ => return,
+        };
+        let Some(token) = self
+            .config
+            .github_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+        else {
+            if let ModalState::Takedown(d) = &mut self.modal {
+                d.error = Some(
+                    "Add a GitHub token to submit takedown requests directly from Shelf.".into(),
+                );
+            }
+            cx.notify();
+            return;
+        };
+        if let ModalState::Takedown(d) = &mut self.modal {
+            d.submitting = true;
+            d.error = None;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = github::create_community_takedown_request(
+                &app_id, &app_name, &repo, role, reason, &details, &token,
+            );
+            let _ = tx.send(WorkerEvent::CommunityTakedownSubmitted(res));
+        });
+        cx.notify();
+    }
+
+    pub fn promote_orphaned_app_to_personal(&mut self, app_id: &str) {
+        if self.config_load_failed {
+            self.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+            return;
+        }
+        let Some(installed) = self.state.installed.get(app_id).cloned() else {
+            return;
+        };
+        let prev_custom = self.config.custom_apps.clone();
+        let prev_hidden = self.config.hidden_app_ids.clone();
+        let promoted = match catalog::promote_installed_to_personal(&mut self.config, &installed) {
+            Ok(app) => app,
+            Err(err) => {
+                self.set_toast(err, true);
+                return;
+            }
+        };
+        if let Err(err) = self.persist_config() {
+            self.config.custom_apps = prev_custom;
+            self.config.hidden_app_ids = prev_hidden;
+            self.set_toast(err, true);
+            return;
+        }
+        let promoted_id = promoted.id.clone();
+        let promoted_name = promoted.name;
+        self.rebuild_merged_apps();
+        self.spawn_icon_fetches();
+        self.start_check_single_update(&promoted_id);
+        self.set_toast(format!("Moved {promoted_name} to My Apps"), false);
+    }
+
     pub fn trigger_add_modal_probe(&mut self, cx: &mut Context<Self>) {
         let repo_input = match &self.modal {
             ModalState::AddApp(d) => {
@@ -1439,6 +1908,7 @@ impl ShelfApp {
         if let ModalState::AddApp(d) = &mut self.modal {
             d.probing = true;
             d.probe_error = None;
+            d.category_menu_open = false;
         }
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
@@ -1505,6 +1975,7 @@ impl ShelfApp {
         cx: &mut Context<Self>,
     ) {
         self.open_menu_app = None;
+        self.details_menu_open = false;
         let is_edit = existing.is_some();
         let (
             editing_app_id,
@@ -1588,6 +2059,7 @@ impl ShelfApp {
                         d.probed_app = None;
                         d.probed_release = None;
                         d.probed_meta = None;
+                        d.probed_from_manifest = false;
                         d.probe_error = None;
                         changed = true;
                     }
@@ -1609,15 +2081,10 @@ impl ShelfApp {
                 .default_value(tag_val)
                 .placeholder("Short description")
         });
-        let category_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(cat_val)
-                .placeholder("Category")
-        });
         let icon_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(icon_val)
-                .placeholder("Auto-detected from repo or paste PNG/ICO URL")
+                .placeholder("Auto-detected from repo or paste HTTPS PNG/ICO URL")
         });
         let asset_pattern_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1629,29 +2096,74 @@ impl ShelfApp {
                 .default_value(exe_val)
                 .placeholder("e.g. app.exe")
         });
+        let request_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. Obsidian, VLC, LocalSend")
+        });
+        let request_repo_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("owner/repo or GitHub URL")
+        });
+        let request_notes_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Optional context for maintainers")
+        });
+        let inline_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste classic token (ghp_...)")
+        });
+        for inp in [
+            &name_input,
+            &tagline_input,
+            &icon_url_input,
+            &asset_pattern_input,
+            &executable_input,
+            &request_name_input,
+            &request_repo_input,
+            &request_notes_input,
+            &inline_token_input,
+        ] {
+            cx.subscribe_in(inp, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         if is_edit {
             name_input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             repo_input.update(cx, |s, cx| s.focus(window, cx));
         }
 
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        let _ = show_advanced;
         self.modal = ModalState::AddApp(Box::new(AddAppDraft {
+            active_tab: AddModalTab::Personal,
+            details_subtab: AddDetailsSubtab::Basic,
             editing_app_id,
             repo_input,
             name_input,
             tagline_input,
-            category_input,
+            category: cat_val,
+            category_menu_open: false,
             icon_url_input,
             asset_pattern_input,
             executable_input,
+            request_name_input,
+            request_repo_input,
+            request_notes_input,
+            inline_token_input,
+            show_inline_token_editor: false,
             install_kind,
-            show_advanced,
             accent,
             probing: false,
             probe_error: None,
             probed_app: None,
             probed_release,
             probed_meta,
+            probed_from_manifest: false,
+            submitting_request: false,
+            request_error: None,
             last_auto_name: String::new(),
             last_auto_tagline: String::new(),
             last_auto_icon: String::new(),
@@ -1660,6 +2172,26 @@ impl ShelfApp {
 
     pub fn open_add_app_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_add_edit_modal(None, window, cx);
+    }
+
+    pub fn open_help_modal(&mut self, state: HelpState) {
+        self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        self.details_menu_open = false;
+        self.modal = ModalState::Help(state);
+    }
+
+    pub fn open_settings_section(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_modal(window, cx);
+        if let ModalState::Settings(d) = &mut self.modal {
+            d.active_section = section;
+        }
     }
 
     pub fn open_edit_app_modal(
@@ -1681,6 +2213,9 @@ impl ShelfApp {
 
     pub fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        self.details_menu_open = false;
         let token_configured = self
             .config
             .github_token
@@ -1700,11 +2235,7 @@ impl ShelfApp {
         let token_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder(if token_configured {
-                    "Enter new token to replace"
-                } else {
-                    "Optional GitHub token (ghp_...)"
-                })
+                .placeholder("Paste classic token (ghp_...)")
         });
         let self_repo_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1713,6 +2244,8 @@ impl ShelfApp {
         });
 
         self.modal = ModalState::Settings(SettingsDraft {
+            active_section: SettingsSection::General,
+            theme_mode: self.config.theme_mode,
             catalog_url_input,
             apps_dir_input,
             token_input,
@@ -1720,9 +2253,9 @@ impl ShelfApp {
             enable_community_apps: self.config.enable_community_apps,
             check_on_startup: self.config.check_updates_on_startup,
             create_shortcuts: self.config.create_start_menu_shortcuts,
-            show_advanced: false,
             token_configured,
             clear_token_requested: false,
+            editing_token: false,
         });
     }
 
@@ -1746,6 +2279,30 @@ impl ShelfApp {
                     draft
                         .apps_dir_input
                         .update(cx, |s, cx| s.set_value(chosen_str, window, cx));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn download_example_shelf_manifest(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start_dir = platform::desktop_dir().unwrap_or_else(|| self.paths.root.clone());
+        let rx = cx.prompt_for_new_path(&start_dir, Some("shelf.json"));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else {
+                return;
+            };
+            let res = std::fs::write(&dest, modals::EXAMPLE_SHELF_MANIFEST_JSON)
+                .map_err(|e| format!("Failed saving shelf.json: {e}"));
+            let _ = this.update_in(cx, |app, _, cx| {
+                match res {
+                    Ok(()) => app.set_toast("Saved example shelf.json", false),
+                    Err(err) => app.set_toast(err, true),
                 }
                 cx.notify();
             });
@@ -1862,6 +2419,9 @@ impl ShelfApp {
             .iter()
             .enumerate()
             .filter(|(_, app)| {
+                if self.tab == Tab::Installed && !self.state.installed.contains_key(&app.id) {
+                    return false;
+                }
                 if self.tab == Tab::Updates && !self.is_app_update_available(&app.id) {
                     return false;
                 }
@@ -1874,19 +2434,6 @@ impl ShelfApp {
                     }
                     SourceFilter::MyApps => {
                         if !app.user_added {
-                            return false;
-                        }
-                    }
-                }
-                match self.status_filter {
-                    StatusFilter::All => {}
-                    StatusFilter::Installed => {
-                        if !self.state.installed.contains_key(&app.id) {
-                            return false;
-                        }
-                    }
-                    StatusFilter::Updates => {
-                        if !self.is_app_update_available(&app.id) {
                             return false;
                         }
                     }
@@ -1948,13 +2495,20 @@ impl ShelfApp {
     }
 
     fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open_menu_app.is_some() {
+        if self.open_menu_app.is_some() || self.source_menu_open || self.sort_menu_open {
             self.open_menu_app = None;
+            self.source_menu_open = false;
+            self.sort_menu_open = false;
+            cx.notify();
+            return;
+        }
+        if self.details_menu_open {
+            self.details_menu_open = false;
             cx.notify();
             return;
         }
         if !matches!(self.modal, ModalState::None) {
-            self.modal = ModalState::None;
+            self.close_modal(window, cx);
             cx.notify();
             return;
         }
@@ -1970,38 +2524,95 @@ impl ShelfApp {
         cx.notify();
     }
 
+    fn on_open_add_app(&mut self, _: &OpenAddApp, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.modal, ModalState::AddApp(_)) {
+            self.open_add_app_modal(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.modal, ModalState::Settings(_)) {
+            self.open_settings_modal(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_open_help(&mut self, _: &OpenHelp, _: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.modal, ModalState::Help(_)) {
+            self.open_help_modal(HelpState {
+                section: HelpSection::CatalogWorkflow,
+                workflow_kind: HelpWorkflowKind::Add,
+                workflow_scope: HelpWorkflowScope::Community,
+            });
+            cx.notify();
+        }
+    }
+
+    fn on_switch_tab_apps(&mut self, _: &SwitchTabApps, _: &mut Window, cx: &mut Context<Self>) {
+        self.tab = Tab::Apps;
+        self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        cx.notify();
+    }
+
+    fn on_switch_tab_installed(
+        &mut self,
+        _: &SwitchTabInstalled,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab = Tab::Installed;
+        self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        cx.notify();
+    }
+
+    fn on_switch_tab_updates(
+        &mut self,
+        _: &SwitchTabUpdates,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab = Tab::Updates;
+        self.open_menu_app = None;
+        self.source_menu_open = false;
+        self.sort_menu_open = false;
+        cx.notify();
+    }
+
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let updates = self.update_count();
         let is_max = window.is_maximized();
         let search_focused = self
             .search_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let has_query = !self.search_input.read(cx).value().is_empty();
 
         div()
             .id("shelf-titlebar")
-            .h(px(56.))
+            .h(px(72.))
             .w_full()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .bg(c(BG_DEEPEST))
+            .bg(c(BG_CANVAS))
             .border_b_1()
-            .border_color(hairline_default())
+            .border_color(hairline_soft())
             .child(
-                // Unified draggable + double-click-to-maximize titlebar region
+                // Left column: Branding + drag zone
                 div()
-                    .id("titlebar-drag-zone")
+                    .id("titlebar-drag-left")
                     .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
+                    .min_w(px(120.))
                     .h_full()
+                    .pl(px(28.))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
                     .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, |ev, window, cx| {
                         if ev.click_count == 2 {
@@ -2015,274 +2626,437 @@ impl ShelfApp {
                     })
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .line_height(px(22.))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(c(TEXT_INK))
+                                            .child("shelf"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .line_height(px(22.))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(c(PRIMARY))
+                                            .child("."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_MUTED))
+                                    .child("by SMH Labs"),
+                            ),
+                    ),
+            )
+            .child(
+                // Center column: True centered pill search bar
+                div()
+                    .id("titlebar-drag-center")
+                    .w(px(380.))
+                    .min_w(px(180.))
+                    .max_w(px(400.))
+                    .h_full()
+                    .px(px(12.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                        if ev.click_count == 2 {
+                            platform::toggle_window_maximize(window);
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        div()
+                            .id("titlebar-search-box")
+                            .w_full()
+                            .h(px(44.))
+                            .pl(px(18.))
+                            .pr(px(5.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(RADIUS_FULL))
+                            .bg(c(BG_CANVAS))
+                            .when(search_focused, |s| {
+                                s.border_2().border_color(c(TEXT_INK))
+                            })
+                            .when(!search_focused, |s| {
+                                s.border_1()
+                                    .border_color(hairline_default())
+                                    .shadow(elevation_shadow())
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.search_input)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .appearance(false),
+                                ),
+                            )
+                            .when(has_query, |el| {
+                                el.child(
+                                    div()
+                                        .id("search-clear-btn")
+                                        .size(px(26.))
+                                        .flex_shrink_0()
+                                        .rounded(px(RADIUS_FULL))
+                                        .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .tooltip(|w, cx| Tooltip::new("Clear search").build(w, cx))
+                                        .on_click(cx.listener(|app, _, window, cx| {
+                                            app.search_input.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(svg_icon("x", 12., c(TEXT_MUTED))),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("search-orb")
+                                    .size(px(34.))
+                                    .flex_shrink_0()
+                                    .rounded(px(RADIUS_FULL))
+                                    .bg(c(PRIMARY))
+                                    .hover(|s| s.bg(c(PRIMARY_ACTIVE)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| Tooltip::new("Search (Ctrl+K)").build(w, cx))
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.search_input
+                                            .update(cx, |s, cx| s.focus(window, cx));
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon("search", 15., c(ON_PRIMARY))),
+                            ),
+                    ),
+            )
+            .child(
+                // Right column: Drag spacer + Toolbar + Windows Controls
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("titlebar-drag-right")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                                if ev.click_count == 2 {
+                                    platform::toggle_window_maximize(window);
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .on_mouse_down(MouseButton::Right, |ev, window, cx| {
+                                window.show_window_menu(ev.position);
+                                cx.stop_propagation();
+                            }),
+                    )
+                    .child(
+                        div()
                             .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .h_full()
-                            .pl(px(20.))
-                            .gap(px(20.))
+                            .gap(px(4.))
                             .child(
                                 div()
+                                    .id("btn-add-app")
+                                    .h(px(34.))
+                                    .px(px(14.))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(8.))
-                                    .child(svg_icon("shelf-logo", 16., c(TEXT_PRIMARY)))
-                                    .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c(TEXT_PRIMARY))
-                                            .child("Shelf"),
-                                    ),
+                                    .gap(px(6.))
+                                    .rounded(px(RADIUS_FULL))
+                                    .bg(c(BG_CANVAS))
+                                    .border_1()
+                                    .border_color(hairline_default())
+                                    .hover(|s| s.bg(c(BG_SURFACE_SOFT)))
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Add app or request (Ctrl+N)").build(w, cx)
+                                    })
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.open_add_app_modal(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon("plus", 14., c(TEXT_INK)))
+                                    .child("Add app"),
                             )
                             .child(
                                 div()
+                                    .id("btn-refresh")
+                                    .size(px(34.))
                                     .flex()
-                                    .flex_row()
                                     .items_center()
-                                    .h_full()
-                                    .gap(px(4.))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_FULL))
+                                    .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Check for updates (F5)").build(w, cx)
                                     })
-                                    .child(self.render_nav_tab("Apps", Tab::Apps, None, cx))
-                                    .child(self.render_nav_tab(
-                                        "Updates",
-                                        Tab::Updates,
-                                        (updates > 0).then_some(updates),
-                                        cx,
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.start_check_all_updates();
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon(
+                                        "refresh",
+                                        16.,
+                                        if self.checking_updates {
+                                            c(PRIMARY)
+                                        } else {
+                                            c(TEXT_INK)
+                                        },
                                     )),
-                            ),
-                    )
-                    .child(
-                        // Center Search Field (36px height, fluid width, never pushes right controls off-screen)
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .px(px(16.))
-                            .h_full()
+                            )
                             .child(
                                 div()
-                                    .id("titlebar-search-box")
-                                    .w_full()
-                                    .max_w(px(360.))
-                                    .min_w(px(140.))
-                                    .h(px(36.))
-                                    .px(px(12.))
+                                    .id("btn-help")
+                                    .size(px(34.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_FULL))
+                                    .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Help & guide (F1)").build(w, cx)
+                                    })
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.open_help_modal(HelpState {
+                                            section: HelpSection::CatalogWorkflow,
+                                            workflow_kind: HelpWorkflowKind::Add,
+                                            workflow_scope: HelpWorkflowScope::Community,
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon("help-circle", 16., c(TEXT_INK))),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-settings")
+                                    .size(px(34.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(RADIUS_FULL))
+                                    .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| Tooltip::new("Settings (Ctrl+,)").build(w, cx))
+                                    .on_click(cx.listener(|app, _, window, cx| {
+                                        app.open_settings_modal(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon("settings", 16., c(TEXT_INK))),
+                            )
+                            .child(div().w(px(1.)).h(px(22.)).mx(px(4.)).bg(hairline_soft()))
+                            .child(
+                                div()
                                     .flex()
                                     .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .rounded(px(8.))
-                                    .bg(c(BG_RAISED))
-                                    .border_1()
-                                    .border_color(if search_focused {
-                                        c_alpha(ACCENT_STEEL, 0.55)
-                                    } else {
-                                        hairline_default()
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(svg_icon("search", 16., c(TEXT_MUTED)))
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&self.search_input)
-                                                .bordered(false)
-                                                .focus_bordered(false)
-                                                .appearance(false),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .child(keycap("Ctrl"))
-                                            .child(keycap("K")),
-                                    ),
+                                    .h_full()
+                                    .child(self.render_win_ctrl(
+                                        "win-min",
+                                        "window-minimize",
+                                        WinCtrlAction::Minimize,
+                                    ))
+                                    .child(self.render_win_ctrl(
+                                        "win-max",
+                                        if is_max {
+                                            "window-restore"
+                                        } else {
+                                            "window-maximize"
+                                        },
+                                        WinCtrlAction::Maximize,
+                                    ))
+                                    .child(self.render_win_ctrl(
+                                        "win-close",
+                                        "window-close",
+                                        WinCtrlAction::Close,
+                                    )),
                             ),
-                    ),
-            )
-            .child(
-                // Right Toolbar + Windows Controls
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .h_full()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("btn-add-app")
-                            .h(px(32.))
-                            .px(px(12.))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .rounded(px(8.))
-                            .bg(c(BG_RAISED))
-                            .border_1()
-                            .border_color(hairline_default())
-                            .shadow(top_highlight_shadow())
-                            .hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
-                            .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(TEXT_PRIMARY))
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.open_add_app_modal(window, cx);
-                                cx.notify();
-                            }))
-                            .child(svg_icon("plus", 14., c(TEXT_SECONDARY)))
-                            .child("Add app"),
-                    )
-                    .child(
-                        div()
-                            .id("btn-refresh")
-                            .size(px(32.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(c(BG_RAISED))
-                            .border_1()
-                            .border_color(hairline_default())
-                            .shadow(top_highlight_shadow())
-                            .hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
-                            .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.start_check_all_updates();
-                                cx.notify();
-                            }))
-                            .child(svg_icon(
-                                "refresh",
-                                14.,
-                                if self.checking_updates {
-                                    c(ACCENT_STEEL)
-                                } else {
-                                    c(TEXT_SECONDARY)
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("btn-settings")
-                            .size(px(32.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(c(BG_RAISED))
-                            .border_1()
-                            .border_color(hairline_default())
-                            .shadow(top_highlight_shadow())
-                            .hover(|s| s.bg(c(BG_RAISED_HOVER)).border_color(hairline_hover()))
-                            .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.open_settings_modal(window, cx);
-                                cx.notify();
-                            }))
-                            .child(svg_icon("settings", 14., c(TEXT_SECONDARY))),
-                    )
-                    .child(div().w(px(1.)).h(px(20.)).mx(px(4.)).bg(hairline_default()))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .h_full()
-                            .child(self.render_win_ctrl(
-                                "win-min",
-                                "window-minimize",
-                                WinCtrlAction::Minimize,
-                            ))
-                            .child(self.render_win_ctrl(
-                                "win-max",
-                                if is_max {
-                                    "window-restore"
-                                } else {
-                                    "window-maximize"
-                                },
-                                WinCtrlAction::Maximize,
-                            ))
-                            .child(self.render_win_ctrl(
-                                "win-close",
-                                "window-close",
-                                WinCtrlAction::Close,
-                            )),
                     ),
             )
     }
 
-    fn render_nav_tab(
+    fn render_bottom_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let updates = self.update_count();
+        let installed_count = self.state.installed.len();
+
+        div()
+            .absolute()
+            .bottom(px(50.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("bottom-nav-dock")
+                    .h(px(48.))
+                    .p(px(5.))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(c(BG_CANVAS))
+                    .border_1()
+                    .border_color(hairline_default())
+                    .shadow(elevation_shadow())
+                    .occlude()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(self.render_dock_tab(
+                        "dock-apps",
+                        "compass",
+                        "Apps",
+                        Tab::Apps,
+                        None,
+                        false,
+                        cx,
+                    ))
+                    .child(self.render_dock_tab(
+                        "dock-installed",
+                        "check-circle",
+                        "Installed",
+                        Tab::Installed,
+                        (installed_count > 0).then_some(installed_count),
+                        false,
+                        cx,
+                    ))
+                    .child(self.render_dock_tab(
+                        "dock-updates",
+                        "arrow-up",
+                        "Updates",
+                        Tab::Updates,
+                        (updates > 0).then_some(updates),
+                        true,
+                        cx,
+                    )),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dock_tab(
         &self,
+        id: &'static str,
+        icon: &'static str,
         label: &'static str,
         tab: Tab,
         badge: Option<usize>,
+        highlight_badge: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.tab == tab;
         div()
-            .id(SharedString::from(format!("tab-{label}")))
-            .h_full()
-            .px(px(12.))
+            .id(id)
+            .h(px(38.))
+            .px(px(16.))
+            .rounded(px(RADIUS_FULL))
+            .bg(if active {
+                c(INK_BTN_BG)
+            } else {
+                c_alpha(BG_CANVAS, 0.0)
+            })
+            .when(!active, |s| s.hover(|h| h.bg(c(BG_SURFACE_SOFT))))
+            .cursor_pointer()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .border_b_2()
-            .border_color(if active {
-                c(TEXT_PRIMARY)
-            } else {
-                c_alpha(BG_DEEPEST, 0.0)
-            })
-            .text_size(px(14.))
+            .gap(px(7.))
+            .text_size(px(13.))
             .font_weight(if active {
-                FontWeight::MEDIUM
+                FontWeight::SEMIBOLD
             } else {
-                FontWeight::NORMAL
+                FontWeight::MEDIUM
             })
             .text_color(if active {
-                c(TEXT_PRIMARY)
+                c(INK_BTN_TEXT)
             } else {
-                c(TEXT_SECONDARY)
+                c(TEXT_MUTED)
             })
-            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-            .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.tab = tab;
                 app.open_menu_app = None;
+                app.source_menu_open = false;
+                app.sort_menu_open = false;
                 cx.notify();
             }))
+            .child(svg_icon(
+                icon,
+                14.,
+                if active {
+                    c(INK_BTN_TEXT)
+                } else {
+                    c(TEXT_MUTED)
+                },
+            ))
             .child(label)
             .when_some(badge, |el, count| {
                 el.child(
                     div()
+                        .h(px(18.))
+                        .px(px(6.))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(if highlight_badge {
+                            c(PRIMARY)
+                        } else if active {
+                            c_alpha(INK_BTN_TEXT, 0.18)
+                        } else {
+                            c(BG_SURFACE_SOFT)
+                        })
                         .flex()
-                        .flex_row()
                         .items_center()
-                        .gap(px(4.))
-                        .child(div().size(px(6.)).rounded(px(99.)).bg(c(ACCENT_STEEL)))
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(12.))
-                                .text_color(c(TEXT_SECONDARY))
-                                .child(count.to_string()),
-                        ),
+                        .justify_center()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if highlight_badge {
+                            c(ON_PRIMARY)
+                        } else if active {
+                            c(INK_BTN_TEXT)
+                        } else {
+                            c(TEXT_MUTED)
+                        })
+                        .child(count.to_string()),
                 )
             })
     }
@@ -2294,26 +3068,39 @@ impl ShelfApp {
         action: WinCtrlAction,
     ) -> impl IntoElement {
         let is_close = action == WinCtrlAction::Close;
+        let tip = match action {
+            WinCtrlAction::Minimize => "Minimize",
+            WinCtrlAction::Maximize => {
+                if icon == "window-restore" {
+                    "Restore"
+                } else {
+                    "Maximize"
+                }
+            }
+            WinCtrlAction::Close => "Close",
+        };
         div()
             .id(id)
+            .group(id)
             .w(px(44.))
             .h_full()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
             .hover(move |s| {
                 if is_close {
-                    s.bg(c_alpha(SEMANTIC_NEGATIVE, 0.85))
+                    s.bg(rgb(WIN_CLOSE_HOVER))
                 } else {
-                    s.bg(c(BG_RAISED))
+                    s.bg(c(BG_SURFACE_SOFT))
                 }
             })
             .active(move |s| {
                 if is_close {
-                    s.bg(c(SEMANTIC_NEGATIVE))
+                    s.bg(rgb(WIN_CLOSE_ACTIVE))
                 } else {
-                    s.bg(c(BG_RAISED_ACTIVE))
+                    s.bg(c(BG_SURFACE_STRONG))
                 }
             })
             .on_click(move |_, window, _| match action {
@@ -2321,215 +3108,222 @@ impl ShelfApp {
                 WinCtrlAction::Maximize => platform::toggle_window_maximize(window),
                 WinCtrlAction::Close => window.remove_window(),
             })
-            .child(svg_icon(icon, 12., c(TEXT_SECONDARY)))
+            .child(
+                svg_icon(icon, 12., c(TEXT_MUTED)).when(is_close, |el| {
+                    el.group_hover(id, |s| s.text_color(rgb(0xFFFFFF)))
+                }),
+            )
     }
 
     fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let updates = self.update_count();
-        let mut category_pills = Vec::with_capacity(self.categories.len());
+        let mut category_tabs = Vec::with_capacity(self.categories.len());
         for cat in &self.categories {
-            category_pills.push(self.render_category_pill(Some(cat.clone()), cat.clone(), cx));
+            category_tabs.push(self.render_category_tab(Some(cat.clone()), cat.clone(), cx));
         }
 
         div()
             .w_full()
             .min_w_0()
-            .px(px(28.))
-            .pt(px(16.))
-            .pb(px(12.))
+            .px(px(32.))
+            .pt(px(14.))
+            .border_b_1()
+            .border_color(hairline_soft())
             .flex()
-            .flex_col()
-            .gap(px(12.))
+            .flex_row()
+            .items_end()
+            .justify_between()
+            .gap(px(16.))
+            .flex_wrap()
             .child(
+                // Clean underlined category strip
                 div()
-                    .w_full()
+                    .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.))
-                            .flex_wrap()
-                            .when(self.config.enable_community_apps, |el| {
-                                el.child(
-                                    // Source filter: All | Community | My Apps (32px tall, 8px outer radius -> 6px inner)
+                    .flex_wrap()
+                    .gap(px(20.))
+                    .child(self.render_category_tab(None, "All", cx))
+                    .children(category_tabs),
+            )
+            .child(
+                // Compact right-side utility pills
+                div()
+                    .flex_shrink_0()
+                    .pb(px(10.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(self.config.enable_community_apps, |el| {
+                        let source_label = match self.source_filter {
+                            SourceFilter::All => "All",
+                            SourceFilter::Community => "Community",
+                            SourceFilter::MyApps => "My Apps",
+                        };
+                        el.child(
+                            div()
+                                .relative()
+                                .flex_shrink_0()
+                                .child(
                                     div()
-                                        .h(px(32.))
-                                        .p(px(2.))
-                                        .rounded(px(8.))
-                                        .bg(c(BG_DEEPEST))
+                                        .id("btn-source-filter")
+                                        .h(px(34.))
+                                        .px(px(14.))
+                                        .rounded(px(RADIUS_FULL))
+                                        .bg(if self.source_menu_open {
+                                            c(BG_SURFACE_SOFT)
+                                        } else {
+                                            c(BG_CANVAS)
+                                        })
                                         .border_1()
-                                        .border_color(hairline_default())
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .child(render_ink_tab_pill(
-                                            SharedString::from("source-All"),
-                                            "All",
-                                            self.source_filter == SourceFilter::All,
-                                            cx.listener(|app, _, _, cx| {
-                                                app.source_filter = SourceFilter::All;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(render_ink_tab_pill(
-                                            SharedString::from("source-Community"),
-                                            "Community",
-                                            self.source_filter == SourceFilter::Community,
-                                            cx.listener(|app, _, _, cx| {
-                                                app.source_filter = SourceFilter::Community;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(render_ink_tab_pill(
-                                            SharedString::from("source-My Apps"),
-                                            "My Apps",
-                                            self.source_filter == SourceFilter::MyApps,
-                                            cx.listener(|app, _, _, cx| {
-                                                app.source_filter = SourceFilter::MyApps;
-                                                cx.notify();
-                                            }),
-                                        )),
-                                )
-                                .child(div().w(px(1.)).h(px(16.)).bg(hairline_default()))
-                            })
-                            .child(
-                                // Status filter: All | Installed | Updates
-                                div()
-                                    .h(px(32.))
-                                    .p(px(2.))
-                                    .rounded(px(8.))
-                                    .bg(c(BG_DEEPEST))
-                                    .border_1()
-                                    .border_color(hairline_default())
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .child(render_ink_tab_pill(
-                                        SharedString::from("status-All"),
-                                        "All",
-                                        self.status_filter == StatusFilter::All,
-                                        cx.listener(|app, _, _, cx| {
-                                            app.status_filter = StatusFilter::All;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(render_ink_tab_pill(
-                                        SharedString::from("status-Installed"),
-                                        "Installed",
-                                        self.status_filter == StatusFilter::Installed,
-                                        cx.listener(|app, _, _, cx| {
-                                            app.status_filter = StatusFilter::Installed;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(render_ink_tab_pill(
-                                        SharedString::from("status-Updates"),
-                                        "Updates",
-                                        self.status_filter == StatusFilter::Updates,
-                                        cx.listener(|app, _, _, cx| {
-                                            app.status_filter = StatusFilter::Updates;
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .when(updates > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("btn-update-all")
-                                        .h(px(32.))
-                                        .px(px(12.))
-                                        .rounded(px(8.))
-                                        .bg(c(PRIMARY_BTN_BG))
-                                        .hover(|s| s.bg(c(PRIMARY_BTN_HOVER)))
-                                        .active(|s| s.bg(c(PRIMARY_BTN_ACTIVE)))
+                                        .border_color(if self.source_menu_open {
+                                            c(TEXT_INK)
+                                        } else {
+                                            hairline_default()
+                                        })
+                                        .hover(|s| s.bg(c(BG_SURFACE_SOFT)))
                                         .cursor_pointer()
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Filter by source").build(w, cx)
+                                        })
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(8.))
+                                        .gap(px(6.))
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(PRIMARY_BTN_TEXT))
+                                        .text_color(c(TEXT_INK))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                         .on_click(cx.listener(|app, _, _, cx| {
-                                            app.start_update_all();
+                                            app.open_menu_app = None;
+                                            app.sort_menu_open = false;
+                                            app.source_menu_open = !app.source_menu_open;
                                             cx.notify();
                                         }))
-                                        .child(svg_icon("arrow-up", 14., c(PRIMARY_BTN_TEXT)))
-                                        .child(format!("Update all ({updates})")),
+                                        .child(format!("Source: {source_label}"))
+                                        .child(svg_icon("chevron-down", 13., c(TEXT_MUTED))),
                                 )
-                            })
+                                .when(self.source_menu_open, |sub| {
+                                    sub.child(
+                                        div().absolute().top(px(40.)).right_0().child(
+                                            deferred(
+                                                anchored()
+                                                    .anchor(Corner::TopRight)
+                                                    .snap_to_window_with_margin(px(12.))
+                                                    .child(
+                                                        self.render_source_dropdown(cx).occlude(),
+                                                    ),
+                                            )
+                                            .with_priority(10),
+                                        ),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(updates > 0, |el| {
+                        el.child(
+                            div()
+                                .id("btn-update-all")
+                                .h(px(34.))
+                                .px(px(14.))
+                                .rounded(px(RADIUS_FULL))
+                                .bg(c(PRIMARY))
+                                .hover(|s| s.bg(c(PRIMARY_ACTIVE)))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(ON_PRIMARY))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.start_update_all();
+                                    cx.notify();
+                                }))
+                                .child(svg_icon("arrow-up", 13., c(ON_PRIMARY)))
+                                .child(format!("Update all ({updates})")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .id("btn-sort")
-                                    .h(px(32.))
-                                    .px(px(12.))
-                                    .rounded(px(8.))
-                                    .bg(c(BG_CARD))
+                                    .h(px(34.))
+                                    .px(px(14.))
+                                    .rounded(px(RADIUS_FULL))
+                                    .bg(if self.sort_menu_open {
+                                        c(BG_SURFACE_SOFT)
+                                    } else {
+                                        c(BG_CANVAS)
+                                    })
                                     .border_1()
-                                    .border_color(hairline_default())
-                                    .hover(|s| s.bg(c(BG_RAISED)).border_color(hairline_hover()))
-                                    .active(|s| s.bg(c(BG_RAISED_ACTIVE)))
+                                    .border_color(if self.sort_menu_open {
+                                        c(TEXT_INK)
+                                    } else {
+                                        hairline_default()
+                                    })
+                                    .hover(|s| s.bg(c(BG_SURFACE_SOFT)))
                                     .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(12.))
-                                    .text_color(c(TEXT_SECONDARY))
-                                    .on_click(cx.listener(|app, _, _, cx| {
-                                        app.sort_by = app.sort_by.next();
-                                        cx.notify();
-                                    }))
-                                    .child(format!("Sort: {}", self.sort_by.label())),
-                            )
-                            .child(
-                                div()
-                                    .h(px(32.))
-                                    .p(px(2.))
-                                    .rounded(px(8.))
-                                    .bg(c(BG_DEEPEST))
-                                    .border_1()
-                                    .border_color(hairline_default())
+                                    .tooltip(|w, cx| Tooltip::new("Sort apps").build(w, cx))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .child(self.render_view_toggle(ViewMode::Grid, "grid", cx))
-                                    .child(self.render_view_toggle(ViewMode::List, "list", cx)),
-                            ),
+                                    .gap(px(6.))
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.open_menu_app = None;
+                                        app.source_menu_open = false;
+                                        app.sort_menu_open = !app.sort_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Sort: {}", self.sort_by.label()))
+                                    .child(svg_icon("chevron-down", 13., c(TEXT_MUTED))),
+                            )
+                            .when(self.sort_menu_open, |el| {
+                                el.child(
+                                    div().absolute().top(px(40.)).right_0().child(
+                                        deferred(
+                                            anchored()
+                                                .anchor(Corner::TopRight)
+                                                .snap_to_window_with_margin(px(12.))
+                                                .child(self.render_sort_dropdown(cx).occlude()),
+                                        )
+                                        .with_priority(10),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .p(px(3.))
+                            .rounded(px(RADIUS_FULL))
+                            .bg(c(BG_SURFACE_SOFT))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(self.render_view_toggle(ViewMode::Grid, "grid", cx))
+                            .child(self.render_view_toggle(ViewMode::List, "list", cx)),
                     ),
             )
-            .when(!self.categories.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(4.))
-                        .child(self.render_category_pill(None, "All categories", cx))
-                        .children(category_pills),
-                )
-            })
     }
 
-    fn render_category_pill(
+    fn render_category_tab(
         &self,
         cat: Option<String>,
         label: impl Into<SharedString>,
@@ -2540,34 +3334,22 @@ impl ShelfApp {
         let id = SharedString::from(format!("cat-{label_s}"));
         div()
             .id(id)
-            .h(px(28.))
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .bg(if active {
-                c(BG_RAISED)
-            } else {
-                c_alpha(BG_CARD, 0.0)
-            })
-            .border_1()
+            .pb(px(12.))
+            .pt(px(4.))
+            .border_b_2()
             .border_color(if active {
-                hairline_default()
+                c(TEXT_INK)
             } else {
-                c_alpha(BG_CARD, 0.0)
+                c_alpha(BG_CANVAS, 0.0)
             })
-            .text_size(px(12.))
+            .text_size(px(14.))
             .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
                 FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
             })
-            .text_color(if active {
-                c(TEXT_PRIMARY)
-            } else {
-                c(TEXT_MUTED)
-            })
-            .hover(|s| s.bg(c_alpha(BG_RAISED, 0.6)).text_color(c(TEXT_PRIMARY)))
+            .text_color(if active { c(TEXT_INK) } else { c(TEXT_MUTED) })
+            .hover(|s| s.text_color(c(TEXT_INK)))
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.category_filter = cat.clone();
@@ -2584,27 +3366,20 @@ impl ShelfApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.view_mode == mode;
+        let tip = match mode {
+            ViewMode::Grid => "Grid view",
+            ViewMode::List => "List view",
+        };
         div()
             .id(SharedString::from(format!("view-{icon}")))
-            .size(px(26.))
+            .size(px(28.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
-            .relative()
-            .when(active, |s| {
-                s.bg(c(BG_RAISED)).shadow(top_highlight_shadow()).child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left(px(suite_tokens::ink_tab::INSET))
-                        .right(px(suite_tokens::ink_tab::INSET))
-                        .h(px(suite_tokens::ink_tab::THICKNESS))
-                        .rounded(px(suite_tokens::ink_tab::RADIUS))
-                        .bg(rgb(active_palette().accent)),
-                )
-            })
+            .rounded(px(RADIUS_FULL))
+            .when(active, |s| s.bg(c(BG_CANVAS)).shadow(elevation_shadow()))
             .cursor_pointer()
+            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.view_mode = mode;
                 cx.notify();
@@ -2612,16 +3387,17 @@ impl ShelfApp {
             .child(svg_icon(
                 icon,
                 14.,
-                if active {
-                    c(TEXT_PRIMARY)
-                } else {
-                    c(TEXT_MUTED)
-                },
+                if active { c(TEXT_INK) } else { c(TEXT_MUTED) },
             ))
     }
 
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let indices = self.filtered_app_indices(cx);
+        let orphans = if self.tab == Tab::Apps && self.source_filter != SourceFilter::MyApps {
+            self.orphaned_installed_apps()
+        } else {
+            Vec::new()
+        };
         let width_px: f32 = window.viewport_size().width.into();
         let cols = if width_px >= 1280.0 {
             4
@@ -2631,7 +3407,7 @@ impl ShelfApp {
             2
         };
 
-        if indices.is_empty() {
+        if indices.is_empty() && orphans.is_empty() {
             let has_hidden_community = self.source_filter == SourceFilter::Community
                 && !catalog::hidden_community_apps(
                     &self.base_catalog,
@@ -2647,15 +3423,17 @@ impl ShelfApp {
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
-                .child(svg_icon("shelf-logo", 32., c(TEXT_MUTED)))
+                .child(svg_icon("shelf-logo", 36., hairline_default()))
                 .child(
                     div()
                         .mt(px(4.))
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(TEXT_PRIMARY))
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_INK))
                         .child(if self.tab == Tab::Updates {
                             "All tools are up to date"
+                        } else if self.tab == Tab::Installed {
+                            "No installed apps yet"
                         } else if (!self.config.enable_community_apps
                             || self.source_filter == SourceFilter::MyApps)
                             && self.config.custom_apps.is_empty()
@@ -2669,10 +3447,12 @@ impl ShelfApp {
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .text_color(c(TEXT_SECONDARY))
+                        .text_size(px(14.))
+                        .text_color(c(TEXT_MUTED))
                         .child(if self.tab == Tab::Updates {
                             "Refresh to check GitHub Releases again"
+                        } else if self.tab == Tab::Installed {
+                            "Browse Apps and click Install to add tools here"
                         } else if (!self.config.enable_community_apps
                             || self.source_filter == SourceFilter::MyApps)
                             && self.config.custom_apps.is_empty()
@@ -2694,20 +3474,42 @@ impl ShelfApp {
             .min_w_0()
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .px(px(28.))
-            .pb(px(24.))
+            .px(px(32.))
+            .pt(px(24.))
+            .pb(px(92.))
             .flex()
             .flex_col()
             .gap(if self.view_mode == ViewMode::Grid {
-                px(16.)
+                px(20.)
             } else {
-                px(8.)
+                px(12.)
             });
+
+        if !orphans.is_empty() {
+            let count = orphans.len();
+            let mut section = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(TEXT_MUTED))
+                        .child(format!("Removed from Community ({count})")),
+                );
+            for (installed, tombstone) in orphans {
+                section = section.child(self.render_orphaned_app_row(installed, tombstone, cx));
+            }
+            body = body.child(section);
+        }
 
         match self.view_mode {
             ViewMode::Grid => {
                 for row_indices in indices.chunks(cols) {
-                    let mut row = div().w_full().min_w_0().flex().flex_row().gap(px(16.));
+                    let mut row = div().w_full().min_w_0().flex().flex_row().gap(px(20.));
                     for &app_idx in row_indices {
                         let app = &self.apps[app_idx];
                         let card_el = card::render_grid_card(self, app, cx);
@@ -2731,19 +3533,221 @@ impl ShelfApp {
         body.into_any_element()
     }
 
+    fn render_orphaned_app_row(
+        &self,
+        installed: InstalledApp,
+        tombstone: Option<RemovedApp>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_security = tombstone
+            .as_ref()
+            .is_some_and(|t| t.severity == RemovalSeverity::Security);
+        let accent = if is_security {
+            c(SEMANTIC_NEGATIVE)
+        } else {
+            c(TEXT_INK)
+        };
+        let border_col = if is_security {
+            c_alpha(SEMANTIC_NEGATIVE, 0.35)
+        } else {
+            hairline_default()
+        };
+        let display_name = installed
+            .name
+            .clone()
+            .unwrap_or_else(|| installed.id.clone());
+        let badge_label = if is_security {
+            "Removed for security"
+        } else {
+            "Delisted from Community"
+        };
+        let detail_text = match &tombstone {
+            Some(t) => format!("{} ({}) · Updates disabled", t.reason, t.removed_at),
+            None => "No longer listed in Community catalog · Updates disabled".to_string(),
+        };
+        let can_promote = !is_security && installed.repo.is_some();
+        let id_open = installed.id.clone();
+        let id_promote = installed.id.clone();
+        let id_uninst = installed.id.clone();
+
+        div()
+            .id(SharedString::from(format!("orphan-row-{}", installed.id)))
+            .w_full()
+            .min_w_0()
+            .p(px(16.))
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_SURFACE_SOFT))
+            .border_1()
+            .border_color(border_col)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(svg_icon("alert-triangle", 18., accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(TEXT_INK))
+                                            .truncate()
+                                            .child(display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(12.))
+                                            .text_color(c(TEXT_MUTED))
+                                            .child(installed.version.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(22.))
+                                            .px(px(10.))
+                                            .rounded(px(RADIUS_FULL))
+                                            .bg(c(BG_CANVAS))
+                                            .border_1()
+                                            .border_color(border_col)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(accent)
+                                            .child(badge_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(c(TEXT_MUTED))
+                                    .truncate()
+                                    .child(detail_text),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(!is_security, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("orphan-open-{}", installed.id)))
+                                .h(px(34.))
+                                .px(px(14.))
+                                .rounded(px(RADIUS_SM))
+                                .bg(c(BG_CANVAS))
+                                .border_1()
+                                .border_color(hairline_default())
+                                .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(TEXT_INK))
+                                .on_click(cx.listener(move |s, _, window, cx| {
+                                    s.launch_app(&id_open, window, cx);
+                                    cx.notify();
+                                }))
+                                .child(if self.launching_apps.contains(&installed.id) {
+                                    "Opening..."
+                                } else {
+                                    "Open"
+                                }),
+                        )
+                    })
+                    .when(can_promote, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "orphan-promote-{}",
+                                    installed.id
+                                )))
+                                .h(px(34.))
+                                .px(px(14.))
+                                .rounded(px(RADIUS_SM))
+                                .bg(c(BG_CANVAS))
+                                .border_1()
+                                .border_color(hairline_default())
+                                .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(TEXT_INK))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.promote_orphaned_app_to_personal(&id_promote);
+                                    cx.notify();
+                                }))
+                                .child("Move to My Apps"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "orphan-uninst-{}",
+                                installed.id
+                            )))
+                            .h(px(34.))
+                            .px(px(14.))
+                            .rounded(px(RADIUS_SM))
+                            .bg(c(SEMANTIC_NEGATIVE))
+                            .hover(|s| s.bg(c(PRIMARY_ACTIVE)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(ON_PRIMARY))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.open_uninstall_modal(id_uninst.clone());
+                                cx.notify();
+                            }))
+                            .child("Uninstall"),
+                    ),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let updates = self.update_count();
         let installed_count = self.state.installed.len();
 
         let (dot_color, status_text) = if self.checking_updates || self.syncing_catalog {
-            (c(ACCENT_STEEL), "Checking for updates".to_string())
+            (c(PRIMARY), "Checking for updates".to_string())
         } else if !self.active_jobs.is_empty() {
             let n = self.active_jobs.len();
             let noun = if n == 1 { "task" } else { "tasks" };
-            (c(ACCENT_STEEL), format!("{n} {noun} running"))
+            (c(PRIMARY), format!("{n} {noun} running"))
         } else if updates > 0 {
             let noun = if updates == 1 { "update" } else { "updates" };
-            (c(ACCENT_STEEL), format!("{updates} {noun} available"))
+            (c(PRIMARY), format!("{updates} {noun} available"))
         } else {
             let n = self.apps.len();
             let noun = if n == 1 { "app" } else { "apps" };
@@ -2751,16 +3755,16 @@ impl ShelfApp {
         };
 
         div()
-            .h(px(32.))
+            .h(px(36.))
             .w_full()
-            .px(px(20.))
+            .px(px(32.))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .bg(c(BG_DEEPEST))
+            .bg(c(BG_CANVAS))
             .border_t_1()
-            .border_color(hairline_default())
+            .border_color(hairline_soft())
             .text_size(px(12.))
             .text_color(c(TEXT_MUTED))
             .child(
@@ -2775,11 +3779,11 @@ impl ShelfApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().size(px(6.)).rounded(px(99.)).bg(dot_color))
+                            .child(div().size(px(6.)).rounded(px(RADIUS_FULL)).bg(dot_color))
                             .child(
                                 div()
                                     .text_color(if updates > 0 {
-                                        c(TEXT_SECONDARY)
+                                        c(TEXT_INK)
                                     } else {
                                         c(TEXT_MUTED)
                                     })
@@ -2792,16 +3796,16 @@ impl ShelfApp {
                             div()
                                 .id("btn-shelf-self-update")
                                 .h(px(22.))
-                                .px(px(8.))
-                                .rounded(px(4.))
-                                .bg(c_alpha(SEMANTIC_POSITIVE, 0.14))
-                                .border_1()
-                                .border_color(c_alpha(SEMANTIC_POSITIVE, 0.35))
+                                .px(px(10.))
+                                .rounded(px(RADIUS_FULL))
+                                .bg(c(PRIMARY))
+                                .hover(|s| s.bg(c(PRIMARY_ACTIVE)))
                                 .flex()
                                 .items_center()
                                 .font_family(FONT_MONO)
                                 .text_size(px(11.))
-                                .text_color(c(SEMANTIC_POSITIVE))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(ON_PRIMARY))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.start_apply_shelf_update();
@@ -2825,19 +3829,132 @@ impl ShelfApp {
                         "{installed_count} installed · {}",
                         format_bytes(self.managed_disk_bytes)
                     ))
-                    .child(div().w(px(1.)).h(px(12.)).bg(hairline_default()))
+                    .child(div().w(px(1.)).h(px(12.)).bg(hairline_soft()))
                     .child(
                         div()
                             .id("status-github")
                             .cursor_pointer()
-                            .hover(|s| s.text_color(c(TEXT_PRIMARY)))
+                            .tooltip(|w, cx| Tooltip::new("Open Shelf on GitHub").build(w, cx))
+                            .hover(|s| s.text_color(c(TEXT_INK)))
                             .on_click(|_, _, _| {
                                 let _ = platform::open_url("https://github.com/devDocs404/Shelf");
                             })
                             .child(svg_icon("github", 14., c(TEXT_MUTED))),
                     )
-                    .child(format!("Shelf {}", self_update::current_version())),
+                    .child(format!("Shelf {} · SMH Labs", self_update::current_version())),
             )
+    }
+
+    fn render_source_dropdown(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let items = [
+            (SourceFilter::All, "All sources"),
+            (SourceFilter::Community, "Community"),
+            (SourceFilter::MyApps, "My Apps"),
+        ];
+        div()
+            .id("source-dropdown-menu")
+            .w(px(168.))
+            .p(px(6.))
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_CANVAS))
+            .border_1()
+            .border_color(hairline_default())
+            .shadow(elevation_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(items.into_iter().map(|(mode, label)| {
+                let active = self.source_filter == mode;
+                div()
+                    .id(SharedString::from(format!("source-opt-{label}")))
+                    .h(px(36.))
+                    .px(px(12.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .hover(|s| s.bg(c(BG_SURFACE_SOFT)))
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { c(TEXT_INK) } else { c(TEXT_MUTED) })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.source_filter = mode;
+                        app.source_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .size(px(6.))
+                                .rounded(px(RADIUS_FULL))
+                                .bg(c(PRIMARY)),
+                        )
+                    })
+            }))
+    }
+
+    fn render_sort_dropdown(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let items = [
+            (SortBy::Name, "Name (A–Z)"),
+            (SortBy::Status, "Status (Installed)"),
+            (SortBy::Category, "Category"),
+        ];
+        div()
+            .id("sort-dropdown-menu")
+            .w(px(184.))
+            .p(px(6.))
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_CANVAS))
+            .border_1()
+            .border_color(hairline_default())
+            .shadow(elevation_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(items.into_iter().map(|(mode, label)| {
+                let active = self.sort_by == mode;
+                div()
+                    .id(SharedString::from(format!("sort-opt-{}", mode.label())))
+                    .h(px(36.))
+                    .px(px(12.))
+                    .rounded(px(RADIUS_SM))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .hover(|s| s.bg(c(BG_SURFACE_SOFT)))
+                    .cursor_pointer()
+                    .text_size(px(14.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { c(TEXT_INK) } else { c(TEXT_MUTED) })
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.sort_by = mode;
+                        app.sort_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .size(px(6.))
+                                .rounded(px(RADIUS_FULL))
+                                .bg(c(PRIMARY)),
+                        )
+                    })
+            }))
     }
 
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2855,44 +3972,47 @@ impl ShelfApp {
 
         let box_el = div()
             .absolute()
-            .right(px(24.))
-            .bottom(px(40.))
-            .max_w(px(400.))
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(8.))
-            .bg(c(BG_CARD))
+            .right(px(28.))
+            .bottom(px(48.))
+            .max_w(px(420.))
+            .px(px(16.))
+            .py(px(12.))
+            .rounded(px(RADIUS_MD))
+            .bg(c(BG_CANVAS))
             .border_1()
             .border_color(border_col)
-            .shadow(floating_shadow())
+            .shadow(elevation_shadow())
+            .occlude()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.))
             .child(
                 div()
-                    .size(px(6.))
-                    .rounded(px(99.))
+                    .size(px(7.))
+                    .rounded(px(RADIUS_FULL))
                     .bg(dot_col)
                     .flex_shrink_0(),
             )
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(12.))
-                    .text_color(c(TEXT_PRIMARY))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(TEXT_INK))
                     .child(toast.message.clone()),
             )
             .child(
                 div()
                     .id("toast-close")
-                    .size(px(20.))
-                    .rounded(px(4.))
-                    .hover(|s| s.bg(c(BG_RAISED)))
+                    .size(px(24.))
+                    .rounded(px(RADIUS_FULL))
+                    .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .tooltip(|w, cx| Tooltip::new("Dismiss").build(w, cx))
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.toast = None;
                         cx.notify();
@@ -2906,41 +4026,54 @@ impl ShelfApp {
 
 impl Render for ShelfApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        if should_poll_theme(
-            self.chrome_applied,
-            self.last_theme_check,
-            now,
-            THEME_POLL_INTERVAL,
-        ) {
-            self.last_theme_check = Some(now);
-            let changed = refresh_system_theme();
-            if !self.chrome_applied || changed {
-                configure_gpui_theme(cx);
-                platform::apply_dark_window_chrome(window, is_light(), active_palette());
-                self.chrome_applied = true;
+        if self.config.theme_mode == ThemeMode::System {
+            let now = Instant::now();
+            if should_poll_theme(
+                self.chrome_applied,
+                self.last_theme_check,
+                now,
+                THEME_POLL_INTERVAL,
+            ) {
+                self.last_theme_check = Some(now);
+                let changed = apply_theme_mode(self.config.theme_mode);
+                if !self.chrome_applied || changed {
+                    self.apply_theme(self.config.theme_mode, window, cx);
+                }
             }
+        }
+
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle);
         }
 
         div()
             .id("shelf-root")
+            .track_focus(&self.focus_handle)
             .key_context("ShelfRoot")
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_refresh_all))
+            .on_action(cx.listener(Self::on_open_add_app))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_help))
+            .on_action(cx.listener(Self::on_switch_tab_apps))
+            .on_action(cx.listener(Self::on_switch_tab_installed))
+            .on_action(cx.listener(Self::on_switch_tab_updates))
             .relative()
             .size_full()
             .overflow_hidden()
             .flex()
             .flex_col()
             .font_family(FONT_UI)
-            .bg(c(BG_PAGE))
-            .text_color(c(TEXT_PRIMARY))
+            .bg(c(BG_CANVAS))
+            .text_color(c(TEXT_INK))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
-                    if app.open_menu_app.is_some() {
+                    if app.open_menu_app.is_some() || app.source_menu_open || app.sort_menu_open {
                         app.open_menu_app = None;
+                        app.source_menu_open = false;
+                        app.sort_menu_open = false;
                         cx.notify();
                     }
                 }),
@@ -2949,7 +4082,7 @@ impl Render for ShelfApp {
             .child(
                 div()
                     .id("shelf-body")
-                    .track_focus(&self.focus_handle)
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -2960,52 +4093,10 @@ impl Render for ShelfApp {
                     .child(self.render_content(window, cx))
                     .child(self.render_status_bar(cx)),
             )
-            .children(self.render_toast(cx))
+            .child(self.render_bottom_dock(cx))
             .children(modals::render_modal(self, window, cx))
+            .children(self.render_toast(cx))
     }
-}
-
-fn render_ink_tab_pill(
-    id: SharedString,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .h(px(26.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .relative()
-        .when(active, |s| {
-            s.bg(c(BG_RAISED)).shadow(top_highlight_shadow()).child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left(px(suite_tokens::ink_tab::INSET))
-                    .right(px(suite_tokens::ink_tab::INSET))
-                    .h(px(suite_tokens::ink_tab::THICKNESS))
-                    .rounded(px(suite_tokens::ink_tab::RADIUS))
-                    .bg(rgb(active_palette().accent)),
-            )
-        })
-        .text_size(px(12.))
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if active {
-            c(TEXT_PRIMARY)
-        } else {
-            c(TEXT_SECONDARY)
-        })
-        .hover(|s| s.text_color(c(TEXT_PRIMARY)))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(label)
 }
 
 fn should_poll_theme(
@@ -3110,6 +4201,7 @@ fn plan_refresh_work(
     syncing_catalog: bool,
     checking_updates: bool,
     apps: &[CatalogApp],
+    removed_apps: &[RemovedApp],
     release_cache: &ReleaseCache,
     repo_cache: &RepoCache,
     now: u64,
@@ -3121,6 +4213,9 @@ fn plan_refresh_work(
     } else {
         apps.iter()
             .filter(|app| {
+                if !app.user_added && catalog::is_app_tombstoned(removed_apps, &app.id) {
+                    return false;
+                }
                 if force {
                     return true;
                 }
@@ -3225,6 +4320,7 @@ mod tests {
             false,
             false,
             std::slice::from_ref(&app),
+            &[],
             &rel_cache,
             &repo_cache,
             now,
@@ -3240,6 +4336,7 @@ mod tests {
             false,
             false,
             std::slice::from_ref(&app),
+            &[],
             &rel_cache,
             &repo_cache,
             now,
@@ -3255,6 +4352,7 @@ mod tests {
             true,
             false,
             std::slice::from_ref(&app),
+            &[],
             &rel_cache,
             &repo_cache,
             now,
@@ -3271,6 +4369,7 @@ mod tests {
             false,
             false,
             &apps,
+            &[],
             &rel_cache,
             &repo_cache,
             now,
@@ -3287,12 +4386,35 @@ mod tests {
             false,
             true,
             &apps,
+            &[],
             &rel_cache,
             &repo_cache,
             now,
         );
         assert!(!busy.start_remote_sync);
         assert!(busy.apps_to_check.is_empty());
+
+        // Tombstoned Community apps are excluded from update checks even when forced.
+        let removed = vec![shelf::core::model::RemovedApp {
+            id: "newtool".into(),
+            removed_at: "2026-12-25".into(),
+            reason: "Withdrawn".into(),
+            severity: shelf::core::model::RemovalSeverity::Delisted,
+        }];
+        let skip_tombstone = plan_refresh_work(
+            true,
+            false,
+            true,
+            false,
+            false,
+            &apps,
+            &removed,
+            &rel_cache,
+            &repo_cache,
+            now,
+        );
+        assert_eq!(skip_tombstone.apps_to_check.len(), 1);
+        assert_eq!(skip_tombstone.apps_to_check[0].id, "tool");
     }
 
     #[test]

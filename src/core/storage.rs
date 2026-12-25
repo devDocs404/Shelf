@@ -570,6 +570,10 @@ mod tests {
                 sha256: Some("abc".into()),
                 shortcuts: Vec::new(),
                 installed_at_unix: 12345,
+                name: Some("ClipOxide".into()),
+                author: Some("devDocs404".into()),
+                repo: Some("devDocs404/ClipOxide".into()),
+                was_community: true,
             },
         );
 
@@ -709,6 +713,7 @@ mod tests {
             version: 1,
             name: "Poisoned".into(),
             apps: vec![make_app("../escape", None)],
+            removed_apps: Vec::new(),
         };
         save_cached_remote_catalog(&paths, &poisoned).unwrap();
         assert!(load_cached_remote_catalog(&paths).is_none());

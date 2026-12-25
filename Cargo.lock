@@ -5367,7 +5367,7 @@ dependencies = [
 
 [[package]]
 name = "shelf"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "directories",
  "embed-resource",

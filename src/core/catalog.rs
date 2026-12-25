@@ -1,5 +1,9 @@
-use super::model::{Catalog, CatalogApp, ShelfConfig, validate_catalog, validate_catalog_app};
-use std::collections::HashSet;
+use super::model::{
+    AppSource, Catalog, CatalogApp, InstalledApp, RemovedApp, ShelfConfig, is_schema_catalog_id,
+    is_valid_hex_accent, validate_catalog, validate_catalog_app, validate_community_app,
+    validate_repo_slug,
+};
+use std::collections::{BTreeMap, HashSet};
 
 const EMBEDDED_DEFAULT_CATALOG: &str = include_str!("../../catalog/community.json");
 
@@ -15,6 +19,8 @@ pub const COMMUNITY_REPO_URL: &str = "https://github.com/devDocs404/Shelf";
 pub enum CommunitySubmissionKind {
     NewApp,
     EditApp,
+    RemoveApp,
+    RequestApp,
 }
 
 /// Parses the starter catalog embedded in the Shelf executable.
@@ -152,90 +158,67 @@ pub fn hidden_community_apps(
     out
 }
 
-fn is_schema_catalog_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-fn is_valid_hex_accent(hex: &str) -> bool {
-    hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Formats an app as a schema-valid `catalog/community.json` entry (never sets `user_added`).
+/// Enforces the single unified Community standard (setup installer, non-empty `asset_patterns`,
+/// `executable`, and HTTPS `icon_url`).
 pub fn format_community_catalog_entry(app: &CatalogApp) -> Result<String, String> {
-    validate_catalog_app(app)?;
-
-    let name = app.name.trim();
-    let tagline = app.tagline.trim();
-    let author = app.author.trim();
-    let category = app.category.trim();
-    for (field, val) in [
-        ("Name", name),
-        ("Tagline", tagline),
-        ("Author", author),
-        ("Category", category),
-    ] {
-        if val.is_empty() {
-            return Err(format!("{field} cannot be empty for Community submission"));
-        }
+    let mut normalized = app.clone();
+    if !is_schema_catalog_id(&normalized.id) {
+        normalized.id = super::model::make_safe_app_id(&normalized.id);
     }
-
-    let id = if is_schema_catalog_id(&app.id) {
-        app.id.clone()
-    } else {
-        super::model::make_safe_app_id(&app.id)
-    };
-    let accent = if is_valid_hex_accent(&app.accent) {
-        app.accent.clone()
-    } else {
-        "#58A6FF".to_string()
-    };
+    normalized.name = normalized.name.trim().to_string();
+    normalized.tagline = normalized.tagline.trim().to_string();
+    normalized.author = normalized.author.trim().to_string();
+    normalized.category = normalized.category.trim().to_string();
+    if !is_valid_hex_accent(&normalized.accent) {
+        normalized.accent = "#58A6FF".to_string();
+    }
+    validate_community_app(&normalized)?;
 
     let mut entry = serde_json::Map::new();
-    entry.insert("id".into(), serde_json::Value::String(id));
-    entry.insert("name".into(), serde_json::Value::String(name.to_string()));
+    entry.insert("id".into(), serde_json::Value::String(normalized.id));
+    entry.insert("name".into(), serde_json::Value::String(normalized.name));
     entry.insert(
         "tagline".into(),
-        serde_json::Value::String(tagline.to_string()),
+        serde_json::Value::String(normalized.tagline),
     );
     entry.insert(
         "author".into(),
-        serde_json::Value::String(author.to_string()),
+        serde_json::Value::String(normalized.author),
     );
     entry.insert(
         "category".into(),
-        serde_json::Value::String(category.to_string()),
+        serde_json::Value::String(normalized.category),
     );
-    entry.insert("accent".into(), serde_json::Value::String(accent));
+    entry.insert(
+        "accent".into(),
+        serde_json::Value::String(normalized.accent),
+    );
 
-    if let Some(icon_url) = app
+    if let Some(icon_url) = normalized
         .icon_url
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        super::github::validate_https_url(icon_url)?;
         entry.insert(
             "icon_url".into(),
             serde_json::Value::String(icon_url.to_string()),
         );
     }
-    if let Some(homepage) = app
+    if let Some(homepage) = normalized
         .homepage
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        super::github::validate_https_url(homepage)?;
         entry.insert(
             "homepage".into(),
             serde_json::Value::String(homepage.to_string()),
         );
     }
 
-    let super::model::AppSource::GithubRelease {
+    let AppSource::GithubRelease {
         repo,
         asset_patterns,
         exclude_patterns,
@@ -243,7 +226,7 @@ pub fn format_community_catalog_entry(app: &CatalogApp) -> Result<String, String
         executable,
         install_kind,
         silent_args,
-    } = &app.source;
+    } = &normalized.source;
 
     let mut source = serde_json::Map::new();
     source.insert(
@@ -251,13 +234,11 @@ pub fn format_community_catalog_entry(app: &CatalogApp) -> Result<String, String
         serde_json::Value::String("github_release".into()),
     );
     source.insert("repo".into(), serde_json::Value::String(repo.clone()));
-    if !asset_patterns.is_empty() {
-        source.insert(
-            "asset_patterns".into(),
-            serde_json::to_value(asset_patterns)
-                .map_err(|e| format!("Failed to serialize asset patterns: {e}"))?,
-        );
-    }
+    source.insert(
+        "asset_patterns".into(),
+        serde_json::to_value(asset_patterns)
+            .map_err(|e| format!("Failed to serialize asset patterns: {e}"))?,
+    );
     if !exclude_patterns.is_empty() {
         source.insert(
             "exclude_patterns".into(),
@@ -318,38 +299,193 @@ pub fn build_community_issue_url(
     app: &CatalogApp,
     kind: CommunitySubmissionKind,
 ) -> Result<String, String> {
-    let json = format_community_catalog_entry(app)?;
-    let (request_type, title) = match kind {
-        CommunitySubmissionKind::NewApp => {
-            ("Add new app", format!("[Catalog]: Add {}", app.name.trim()))
+    let name = app.name.trim();
+    let repo = app.source.repo();
+    let final_url = match kind {
+        CommunitySubmissionKind::NewApp | CommunitySubmissionKind::EditApp => {
+            let json = format_community_catalog_entry(app)?;
+            let (request_type, title) = match kind {
+                CommunitySubmissionKind::NewApp => ("Add new app", format!("[Catalog]: Add {name}")),
+                CommunitySubmissionKind::EditApp => {
+                    ("Update existing app", format!("[Catalog]: Update {name}"))
+                }
+                _ => unreachable!(),
+            };
+            let base_url = format!(
+                "{COMMUNITY_REPO_URL}/issues/new?template=community-submit.yml&title={}&request_type={}&repo={}",
+                percent_encode_query(&title),
+                percent_encode_query(request_type),
+                percent_encode_query(repo),
+            );
+            let full_url = format!("{base_url}&catalog_json={}", percent_encode_query(&json));
+            // Omit large JSON payloads so Windows ShellExecuteW does not reject oversized URLs.
+            if full_url.len() <= 4000 {
+                full_url
+            } else {
+                base_url
+            }
         }
-        CommunitySubmissionKind::EditApp => (
-            "Update existing app",
-            format!("[Catalog]: Update {}", app.name.trim()),
-        ),
-    };
-    let base_url = format!(
-        "{COMMUNITY_REPO_URL}/issues/new?template=community-app.yml&title={}&request_type={}&repo={}",
-        percent_encode_query(&title),
-        percent_encode_query(request_type),
-        percent_encode_query(app.source.repo()),
-    );
-    let full_url = format!("{base_url}&catalog_json={}", percent_encode_query(&json));
-    // Omit large JSON payloads so Windows ShellExecuteW does not reject oversized URLs.
-    let final_url = if full_url.len() <= 4000 {
-        full_url
-    } else {
-        base_url
+        CommunitySubmissionKind::RemoveApp => {
+            validate_catalog_app(app)?;
+            let title = format!("[Takedown]: Remove {name}");
+            format!(
+                "{COMMUNITY_REPO_URL}/issues/new?template=community-takedown.yml&title={}&app_id={}&repo={}",
+                percent_encode_query(&title),
+                percent_encode_query(&app.id),
+                percent_encode_query(repo),
+            )
+        }
+        CommunitySubmissionKind::RequestApp => {
+            build_community_request_url(Some(repo), (!name.is_empty()).then_some(name))?
+        }
     };
     super::github::validate_https_url(&final_url)?;
     Ok(final_url)
 }
 
-/// Merges embedded default catalog, optional remote catalog, and user-added apps.
+/// Builds a lightweight Community app request URL without requiring a full `CatalogApp` or JSON.
+pub fn build_community_request_url(
+    repo: Option<&str>,
+    app_name: Option<&str>,
+) -> Result<String, String> {
+    let clean_name = app_name.map(str::trim).filter(|s| !s.is_empty());
+    let clean_repo = repo.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(slug) = clean_repo {
+        validate_repo_slug(slug)?;
+    }
+    let title = match clean_name {
+        Some(name) => format!("[Request]: {name}"),
+        None => "[Request]: ".to_string(),
+    };
+    let mut url = format!(
+        "{COMMUNITY_REPO_URL}/issues/new?template=community-request.yml&title={}",
+        percent_encode_query(&title),
+    );
+    if let Some(name) = clean_name {
+        url.push_str("&app_name=");
+        url.push_str(&percent_encode_query(name));
+    }
+    if let Some(slug) = clean_repo {
+        url.push_str("&repo=");
+        url.push_str(&percent_encode_query(slug));
+    }
+    super::github::validate_https_url(&url)?;
+    Ok(url)
+}
+
+/// Returns the active Community catalog's tombstone list (`remote` when synced, else `base`).
+pub fn active_removed_apps(base: &Catalog, remote: Option<&Catalog>) -> Vec<RemovedApp> {
+    remote
+        .map(|r| r.removed_apps.clone())
+        .unwrap_or_else(|| base.removed_apps.clone())
+}
+
+/// Finds a tombstone entry by app ID in the active Community catalog.
+pub fn find_removed_app(
+    base: &Catalog,
+    remote: Option<&Catalog>,
+    app_id: &str,
+) -> Option<RemovedApp> {
+    let list = match remote {
+        Some(r) => &r.removed_apps,
+        None => &base.removed_apps,
+    };
+    list.iter().find(|r| r.id == app_id).cloned()
+}
+
+/// Returns true if `app_id` appears in `removed`.
+pub fn is_app_tombstoned(removed: &[RemovedApp], app_id: &str) -> bool {
+    removed.iter().any(|r| r.id == app_id)
+}
+
+/// Returns installed apps whose ID is absent from the active merged catalog, paired with any tombstone.
+pub fn orphaned_installed_apps(
+    merged: &[CatalogApp],
+    installed: &BTreeMap<String, InstalledApp>,
+    removed: &[RemovedApp],
+) -> Vec<(InstalledApp, Option<RemovedApp>)> {
+    let active_ids: HashSet<&str> = merged.iter().map(|a| a.id.as_str()).collect();
+    let mut out = Vec::new();
+    for (id, inst) in installed {
+        if active_ids.contains(id.as_str()) {
+            continue;
+        }
+        let tombstone = removed.iter().find(|r| r.id == *id).cloned();
+        out.push((inst.clone(), tombstone));
+    }
+    out
+}
+
+/// Converts a delisted/orphaned installed app into a Personal App entry using its saved snapshot.
+pub fn promote_installed_to_personal(
+    config: &mut ShelfConfig,
+    installed: &InstalledApp,
+) -> Result<CatalogApp, String> {
+    let repo_raw = installed
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Cannot convert '{}' to a personal app: repository metadata is unavailable",
+                installed.id
+            )
+        })?;
+    let repo = super::model::normalize_repo_slug(repo_raw)?;
+    let (owner, repo_name) = repo.split_once('/').unwrap_or((&repo, &repo));
+    let name = installed
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(repo_name)
+        .to_string();
+    let author = installed
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(owner)
+        .to_string();
+    let executable = installed
+        .executable_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+
+    let app = CatalogApp {
+        id: installed.id.clone(),
+        name,
+        tagline: "Previously installed from Community catalog".into(),
+        author,
+        category: "Utilities".into(),
+        accent: "#58A6FF".into(),
+        icon_url: None,
+        homepage: Some(format!("https://github.com/{repo}")),
+        source: AppSource::GithubRelease {
+            repo,
+            asset_patterns: Vec::new(),
+            exclude_patterns: Vec::new(),
+            checksum_patterns: vec!["*.sha256".into(), "*checksum*".into()],
+            executable,
+            install_kind: installed.install_kind,
+            silent_args: None,
+        },
+        user_added: true,
+    };
+    validate_catalog_app(&app)?;
+    register_custom_app(config, app.clone());
+    Ok(app)
+}
+
+/// Merges the active Community catalog and user-added apps.
 ///
-/// Order of precedence (highest wins on duplicate `id`):
-/// `custom` -> `remote` -> `base`, minus any `hidden_app_ids` (unless re-added as custom).
-/// When `include_community` is false, base and remote community catalogs are omitted.
+/// When `remote` is `Some`, it is authoritative for Community apps so remote removals/takedowns
+/// propagate immediately instead of resurfacing embedded `base` entries. `base` is used only as
+/// the offline fallback when `remote` is `None`.
+///
+/// `removed_apps` tombstones exclude Community entries while leaving Personal `custom_apps` intact.
 pub fn merge_catalogs(
     base: Catalog,
     remote: Option<Catalog>,
@@ -383,11 +519,14 @@ pub fn merge_catalogs(
     };
 
     if include_community {
-        for app in base.apps {
-            upsert(app, false);
-        }
-        if let Some(rem) = remote {
-            for app in rem.apps {
+        let active = remote.unwrap_or(base);
+        let removed_ids: HashSet<String> = active
+            .removed_apps
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        for app in active.apps {
+            if !removed_ids.contains(&app.id) {
                 upsert(app, false);
             }
         }
@@ -405,7 +544,8 @@ pub fn merge_catalogs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{AppSource, InstallKind};
+    use crate::core::model::{AppSource, InstallKind, RemovalSeverity};
+    use std::path::PathBuf;
 
     fn sample_app(id: &str, name: &str) -> CatalogApp {
         CatalogApp {
@@ -415,15 +555,15 @@ mod tests {
             author: "me".into(),
             category: "Utilities".into(),
             accent: "#38BDF8".into(),
-            icon_url: None,
+            icon_url: Some("https://example.com/icon.png".into()),
             homepage: None,
             source: AppSource::GithubRelease {
                 repo: format!("me/{id}"),
-                asset_patterns: vec![],
+                asset_patterns: vec!["*setup.exe".into()],
                 exclude_patterns: vec![],
                 checksum_patterns: vec![],
-                executable: None,
-                install_kind: InstallKind::Auto,
+                executable: Some(format!("{id}.exe")),
+                install_kind: InstallKind::NsisInstaller,
                 silent_args: None,
             },
             user_added: false,
@@ -434,14 +574,17 @@ mod tests {
     fn embedded_catalog_parses_community_starter_apps() {
         let cat = load_embedded_catalog().unwrap();
         assert!(validate_catalog(&cat).is_ok());
-        assert_eq!(cat.apps.len(), 10);
+        assert!(cat.removed_apps.is_empty());
+        assert_eq!(cat.apps.len(), 4);
         let ids: Vec<&str> = cat.apps.iter().map(|a| a.id.as_str()).collect();
         assert!(ids.contains(&"clip"));
         assert!(ids.contains(&"notepad"));
         assert!(ids.contains(&"bench"));
         assert!(ids.contains(&"calculator"));
-        assert!(ids.contains(&"powertoys"));
-        assert!(cat.apps.iter().all(|a| !a.user_added));
+        for app in &cat.apps {
+            assert!(!app.user_added);
+            assert!(validate_community_app(app).is_ok());
+        }
     }
 
     #[test]
@@ -450,7 +593,8 @@ mod tests {
         let remote = Catalog {
             version: 1,
             name: "Remote".into(),
-            apps: vec![sample_app("newtool", "NewTool")],
+            apps: vec![sample_app("bench", "Bench"), sample_app("newtool", "NewTool")],
+            removed_apps: Vec::new(),
         };
         let custom = vec![sample_app("custom1", "CustomApp")];
         let hidden = vec!["bench".to_string()];
@@ -459,6 +603,112 @@ mod tests {
         assert!(merged.iter().any(|a| a.id == "newtool"));
         assert!(merged.iter().any(|a| a.id == "custom1" && a.user_added));
         assert!(!merged.iter().any(|a| a.id == "bench"));
+        // Remote catalog is authoritative: apps absent from `remote` do not resurface from `base`.
+        assert!(!merged.iter().any(|a| a.id == "clip"));
+        assert!(!merged.iter().any(|a| a.id == "notepad"));
+        assert!(!merged.iter().any(|a| a.id == "calculator"));
+    }
+
+    #[test]
+    fn merge_respects_removed_apps_tombstones_but_keeps_personal_apps() {
+        let base = load_embedded_catalog().unwrap();
+        let remote = Catalog {
+            version: 1,
+            name: "Remote".into(),
+            apps: vec![sample_app("clip", "Clip"), sample_app("bench", "Bench")],
+            removed_apps: vec![RemovedApp {
+                id: "clip".into(),
+                removed_at: "2026-12-25".into(),
+                reason: "Withdrawn".into(),
+                severity: RemovalSeverity::Delisted,
+            }],
+        };
+        let merged = merge_catalogs(base.clone(), Some(remote.clone()), &[], &[], true);
+        assert!(!merged.iter().any(|a| a.id == "clip"));
+        assert!(merged.iter().any(|a| a.id == "bench"));
+
+        // A user's Personal copy with the same ID stays visible.
+        let personal_clip = sample_app("clip", "Clip Personal");
+        let merged_with_personal =
+            merge_catalogs(base, Some(remote), &[personal_clip], &[], true);
+        assert!(
+            merged_with_personal
+                .iter()
+                .any(|a| a.id == "clip" && a.user_added)
+        );
+    }
+
+    #[test]
+    fn orphaned_installed_apps_and_promote_to_personal_work() {
+        let base = load_embedded_catalog().unwrap();
+        let tombstone = RemovedApp {
+            id: "old-tool".into(),
+            removed_at: "2026-12-25".into(),
+            reason: "Publisher withdrawal".into(),
+            severity: RemovalSeverity::Delisted,
+        };
+        let remote = Catalog {
+            version: 1,
+            name: "Remote".into(),
+            apps: vec![sample_app("clip", "Clip")],
+            removed_apps: vec![tombstone.clone()],
+        };
+        let removed = active_removed_apps(&base, Some(&remote));
+        assert_eq!(find_removed_app(&base, Some(&remote), "old-tool"), Some(tombstone.clone()));
+        assert!(is_app_tombstoned(&removed, "old-tool"));
+
+        let mut installed = BTreeMap::new();
+        installed.insert(
+            "clip".into(),
+            InstalledApp {
+                id: "clip".into(),
+                version: "1.0.0".into(),
+                install_kind: InstallKind::NsisInstaller,
+                install_dir: PathBuf::from(r"C:\Apps\Clip"),
+                executable_path: PathBuf::from(r"C:\Apps\Clip\clip.exe"),
+                uninstall_command: None,
+                sha256: None,
+                shortcuts: vec![],
+                installed_at_unix: 100,
+                name: Some("Clip".into()),
+                author: Some("devDocs404".into()),
+                repo: Some("devDocs404/Clip".into()),
+                was_community: true,
+            },
+        );
+        let orphan = InstalledApp {
+            id: "old-tool".into(),
+            version: "2.1.0".into(),
+            install_kind: InstallKind::NsisInstaller,
+            install_dir: PathBuf::from(r"C:\Apps\OldTool"),
+            executable_path: PathBuf::from(r"C:\Apps\OldTool\oldtool.exe"),
+            uninstall_command: None,
+            sha256: None,
+            shortcuts: vec![],
+            installed_at_unix: 200,
+            name: Some("Old Tool".into()),
+            author: Some("acme".into()),
+            repo: Some("acme/old-tool".into()),
+            was_community: true,
+        };
+        installed.insert("old-tool".into(), orphan.clone());
+
+        let merged = merge_catalogs(base, Some(remote), &[], &[], true);
+        let orphans = orphaned_installed_apps(&merged, &installed, &removed);
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].0.id, "old-tool");
+        assert_eq!(orphans[0].1, Some(tombstone));
+
+        let mut config = ShelfConfig::default();
+        let promoted = promote_installed_to_personal(&mut config, &orphan).unwrap();
+        assert!(promoted.user_added);
+        assert_eq!(promoted.id, "old-tool");
+        assert_eq!(promoted.source.repo(), "acme/old-tool");
+        assert_eq!(config.custom_apps.len(), 1);
+
+        let mut no_repo = orphan;
+        no_repo.repo = None;
+        assert!(promote_installed_to_personal(&mut config, &no_repo).is_err());
     }
 
     #[test]
@@ -512,6 +762,7 @@ mod tests {
                 version: 1,
                 name: "Bad".into(),
                 apps: vec![app],
+                removed_apps: Vec::new(),
             })
             .unwrap();
             assert!(parse_and_validate_catalog(&json).is_err());
@@ -548,6 +799,7 @@ mod tests {
             version: 1,
             name: "Base".into(),
             apps: vec![make_valid("good"), make_valid("../bad"), bad_exe_app],
+            removed_apps: Vec::new(),
         };
         let merged = merge_catalogs(base, None, &[], &[], true);
         assert_eq!(merged.len(), 1);
@@ -659,9 +911,6 @@ mod tests {
             for field in ["name", "tagline", "author", "category"] {
                 assert!(!app[field].as_str().unwrap().is_empty());
             }
-            if let Some(split) = app.get("accent_split") {
-                assert!(split.is_null() || split.as_u64().is_some());
-            }
             let accent = app["accent"].as_str().unwrap();
             assert!(
                 accent.len() == 7
@@ -673,10 +922,9 @@ mod tests {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
             );
-            for opt_url in ["icon_url", "homepage"] {
-                if let Some(val) = app.get(opt_url) {
-                    assert!(val.is_null() || val.as_str().is_some());
-                }
+            assert!(app["icon_url"].as_str().unwrap().starts_with("https://"));
+            if let Some(val) = app.get("homepage") {
+                assert!(val.is_null() || val.as_str().unwrap().starts_with("https://"));
             }
 
             let src = app["source"].as_object().unwrap();
@@ -692,9 +940,7 @@ mod tests {
             assert!(parts.next().is_some_and(|s| !s.is_empty()));
             assert!(parts.next().is_some_and(|s| !s.is_empty()));
             assert!(parts.next().is_none());
-            if let Some(kind) = src.get("install_kind") {
-                assert!(valid_kinds.contains(kind.as_str().unwrap()));
-            }
+            assert!(valid_kinds.contains(src["install_kind"].as_str().unwrap()));
             if let Some(args) = src.get("silent_args") {
                 assert!(
                     args.is_null()
@@ -703,7 +949,14 @@ mod tests {
                             .is_some_and(|arr| arr.iter().all(|v| v.is_string()))
                 );
             }
-            for arr_field in ["asset_patterns", "exclude_patterns", "checksum_patterns"] {
+            let asset_patterns = src["asset_patterns"].as_array().unwrap();
+            assert!(!asset_patterns.is_empty());
+            assert!(
+                asset_patterns
+                    .iter()
+                    .all(|items| items.as_str().is_some_and(|s| !s.is_empty()))
+            );
+            for arr_field in ["exclude_patterns", "checksum_patterns"] {
                 if let Some(arr) = src.get(arr_field) {
                     assert!(
                         arr.as_array()
@@ -711,8 +964,33 @@ mod tests {
                     );
                 }
             }
-            if let Some(exe) = src.get("executable") {
-                assert!(exe.is_null() || exe.as_str().is_some());
+            assert!(!src["executable"].as_str().unwrap().is_empty());
+        }
+
+        if let Some(removed_val) = root_obj.get("removed_apps") {
+            let rem_schema = &schema["properties"]["removed_apps"]["items"];
+            let rem_props = rem_schema["properties"].as_object().unwrap();
+            let valid_sev: HashSet<&str> = rem_props["severity"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let mut seen_removed = HashSet::new();
+            for item in removed_val.as_array().unwrap() {
+                let obj = item.as_object().unwrap();
+                for req in rem_schema["required"].as_array().unwrap() {
+                    assert!(obj.contains_key(req.as_str().unwrap()));
+                }
+                for key in obj.keys() {
+                    assert!(rem_props.contains_key(key), "unexpected removed_apps key: {key}");
+                }
+                let id = obj["id"].as_str().unwrap();
+                assert!(seen_removed.insert(id), "duplicate removed id: {id}");
+                assert!(!seen_ids.contains(id), "id in both apps and removed_apps: {id}");
+                assert!(!obj["removed_at"].as_str().unwrap().is_empty());
+                assert!(!obj["reason"].as_str().unwrap().is_empty());
+                assert!(valid_sev.contains(obj["severity"].as_str().unwrap()));
             }
         }
 
@@ -761,6 +1039,7 @@ mod tests {
                 sample_app("bench", "Bench Remote"),
                 sample_app("rem-only", "Remote App"),
             ],
+            removed_apps: Vec::new(),
         };
         let mut config = ShelfConfig::default();
 
@@ -797,23 +1076,27 @@ mod tests {
         let AppSource::GithubRelease {
             asset_patterns,
             executable,
+            install_kind,
             ..
         } = &mut app.source;
-        *asset_patterns = vec!["*win*.zip".into()];
+        *asset_patterns = vec!["*setup.exe".into()];
         *executable = Some("myapp.exe".into());
+        *install_kind = InstallKind::NsisInstaller;
 
         let json_str = format_community_catalog_entry(&app).unwrap();
         let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(val["id"], "my-app");
         assert_eq!(val["accent"], "#58A6FF");
         assert!(val.get("user_added").is_none());
+        assert!(val.get("accent_split").is_none());
         assert_eq!(val["source"]["type"], "github_release");
         assert_eq!(val["source"]["executable"], "myapp.exe");
-        assert_eq!(val["source"]["asset_patterns"][0], "*win*.zip");
+        assert_eq!(val["source"]["asset_patterns"][0], "*setup.exe");
+        assert_eq!(val["source"]["install_kind"], "nsis_installer");
 
         let new_url = build_community_issue_url(&app, CommunitySubmissionKind::NewApp).unwrap();
         assert!(new_url.starts_with(
-            "https://github.com/devDocs404/Shelf/issues/new?template=community-app.yml&"
+            "https://github.com/devDocs404/Shelf/issues/new?template=community-submit.yml&"
         ));
         assert!(new_url.contains("request_type=Add%20new%20app"));
         assert!(new_url.contains("catalog_json="));
@@ -822,6 +1105,36 @@ mod tests {
         let edit_url = build_community_issue_url(&app, CommunitySubmissionKind::EditApp).unwrap();
         assert!(edit_url.contains("request_type=Update%20existing%20app"));
         assert!(crate::platform::validate_http_url(&edit_url).is_ok());
+
+        let takedown_url =
+            build_community_issue_url(&app, CommunitySubmissionKind::RemoveApp).unwrap();
+        assert!(takedown_url.contains("template=community-takedown.yml"));
+        assert!(takedown_url.contains("app_id=My_App"));
+        assert!(crate::platform::validate_http_url(&takedown_url).is_ok());
+
+        let req_url = build_community_issue_url(&app, CommunitySubmissionKind::RequestApp).unwrap();
+        assert!(req_url.contains("template=community-request.yml"));
+        assert!(crate::platform::validate_http_url(&req_url).is_ok());
+
+        let light_req = build_community_request_url(Some("owner/cool-app"), Some("Cool App")).unwrap();
+        assert!(light_req.contains("template=community-request.yml"));
+        assert!(light_req.contains("repo=owner%2Fcool-app"));
+        assert!(build_community_request_url(Some("not-a-repo"), None).is_err());
+
+        // Unified standard rejects portable apps, missing icon_url, or empty asset_patterns.
+        let mut portable = app.clone();
+        let AppSource::GithubRelease { install_kind, .. } = &mut portable.source;
+        *install_kind = InstallKind::PortableZip;
+        assert!(format_community_catalog_entry(&portable).is_err());
+
+        let mut no_icon = app.clone();
+        no_icon.icon_url = None;
+        assert!(format_community_catalog_entry(&no_icon).is_err());
+
+        let mut no_patterns = app.clone();
+        let AppSource::GithubRelease { asset_patterns, .. } = &mut no_patterns.source;
+        asset_patterns.clear();
+        assert!(format_community_catalog_entry(&no_patterns).is_err());
 
         // Rejects unsafe URLs and filenames.
         let mut bad_home = app.clone();

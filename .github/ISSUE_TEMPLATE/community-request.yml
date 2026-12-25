@@ -1,0 +1,37 @@
+name: Request a Community App
+description: Suggest an open-source Windows app for publishers or maintainers to consider adding to Shelf.
+title: "[Request]: "
+labels: ["community-catalog", "app-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Want an app listed in the Community catalog? Share the repository link below.
+        No JSON or manifest work is needed to request an app — maintainers or the publisher will handle standardization through a **Community App Submission**.
+
+        If you just want to use the app right away, you can add it locally in Shelf under **My Apps**.
+
+  - type: input
+    id: app_name
+    attributes:
+      label: App name
+      placeholder: My App
+    validations:
+      required: true
+
+  - type: input
+    id: repo
+    attributes:
+      label: GitHub repository
+      description: Public `owner/repo` slug or URL.
+      placeholder: owner/my-app
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Why should this app be added?
+      description: Brief description and any helpful context (e.g. whether it ships a Windows setup installer).
+    validations:
+      required: false
