@@ -35,7 +35,8 @@ flume = "0.11"
 suite-tokens = { path = "vendor/suite-tokens" }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+# 0.2.190 dropped ENOATTR on Linux, which the xattr 0.2.3 that gpui needs still uses.
+libc = "0.2, <0.2.190"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
