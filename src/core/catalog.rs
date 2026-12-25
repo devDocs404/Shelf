@@ -253,7 +253,7 @@ pub fn fetch_personal_shelf(
     token: Option<&str>,
 ) -> Result<PersonalShelfFetchOutcome, String> {
     let norm = normalize_personal_shelf_url(url_input)?;
-    let agent = super::github::build_api_agent();
+    let agent = super::github::api_agent();
     let tok = token.map(str::trim).filter(|s| !s.is_empty());
 
     // GitHub Gist URL -> fetch JSON from Gist API.
@@ -284,11 +284,7 @@ pub fn fetch_personal_shelf(
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_PERSONAL_SHELF_BYTES as u64 + 65536)
-            .read_to_string()
+        let body = super::github::read_text(&mut resp, MAX_PERSONAL_SHELF_BYTES as u64 + 65536)
             .map_err(|e| format!("Failed reading GitHub Gist body: {e}"))?;
         let gist: serde_json::Value =
             serde_json::from_str(&body).map_err(|e| format!("Invalid Gist API JSON: {e}"))?;
@@ -336,11 +332,7 @@ pub fn fetch_personal_shelf(
                     .get("etag")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                let body = resp
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_PERSONAL_SHELF_BYTES as u64 + 1)
-                    .read_to_string()
+                let body = super::github::read_text(&mut resp, MAX_PERSONAL_SHELF_BYTES as u64 + 1)
                     .map_err(|e| format!("Failed reading personal shelf.json: {e}"))?;
                 let apps = parse_and_validate_personal_shelf(&body, norm.fallback_repo.as_deref())?;
                 return Ok(PersonalShelfFetchOutcome::Updated(PersonalShelfSyncData {
@@ -383,11 +375,7 @@ pub fn fetch_personal_shelf(
                 .get("etag")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let body = resp
-                .body_mut()
-                .with_config()
-                .limit(MAX_PERSONAL_SHELF_BYTES as u64 + 1)
-                .read_to_string()
+            let body = super::github::read_text(&mut resp, MAX_PERSONAL_SHELF_BYTES as u64 + 1)
                 .map_err(|e| format!("Failed reading personal shelf.json: {e}"))?;
             let apps = parse_and_validate_personal_shelf(&body, norm.fallback_repo.as_deref())?;
             return Ok(PersonalShelfFetchOutcome::Updated(PersonalShelfSyncData {
@@ -441,7 +429,7 @@ pub fn fetch_remote_catalog(url: &str, token: Option<&str>) -> Result<Catalog, S
     let trimmed = url.trim();
     super::github::validate_https_url(trimmed)?;
 
-    let agent = super::github::build_api_agent();
+    let agent = super::github::api_agent();
     let mut req = agent
         .get(trimmed)
         .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")))
@@ -459,9 +447,7 @@ pub fn fetch_remote_catalog(url: &str, token: Option<&str>) -> Result<Catalog, S
     if status != 200 {
         return Err(format!("Remote catalog returned HTTP {status}"));
     }
-    let body = resp
-        .body_mut()
-        .read_to_string()
+    let body = super::github::read_text(&mut resp, super::github::MAX_TEXT_BYTES)
         .map_err(|e| format!("Failed to read remote catalog body: {e}"))?;
     parse_and_validate_catalog(&body)
 }

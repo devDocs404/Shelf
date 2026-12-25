@@ -1859,6 +1859,9 @@ fn save_add_or_edit_modal(s: &mut ShelfApp, cx: &mut Context<ShelfApp>) {
         }
         if source_changed {
             s.start_check_single_update(&id);
+            if s.page_app.as_ref() == Some(&id) {
+                s.fetch_readme_for_app(id);
+            }
         }
         s.modal = ModalState::None;
         s.set_toast(format!("Saved changes to {}", updated.name), false);

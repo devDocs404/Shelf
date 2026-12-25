@@ -1,11 +1,13 @@
 use super::{
     app::ShelfApp,
+    home::{GRID_ROW, LIST_ROW},
     motion,
     theme::{
         BG_CANVAS, BG_SURFACE_SOFT, BG_SURFACE_STRONG, BORDER_STRONG, ClipLines as _, FONT_MONO,
         KeyboardFocus as _, ON_PRIMARY, ON_UPDATE, PRIMARY, RADIUS_FULL, RADIUS_MD, RADIUS_SM,
         SEMANTIC_NEGATIVE, TEXT_BODY, TEXT_INK, TEXT_MUTED, UPDATE, UPDATE_FILL, UPDATE_FILL_HOVER,
-        c, c_alpha, elevation_shadow, hairline_default, hairline_soft, svg_icon, with_alpha,
+        c, c_alpha, elevation_shadow, fit_lines, hairline_default, hairline_soft, svg_icon,
+        with_alpha,
     },
 };
 use gpui::{prelude::*, *};
@@ -73,6 +75,7 @@ fn render_name_line(app: &CatalogApp) -> Div {
 pub fn render_grid_card(
     app_state: &ShelfApp,
     app: &CatalogApp,
+    width: f32,
     cx: &mut Context<ShelfApp>,
 ) -> Stateful<Div> {
     let accent = app_state.app_accent(app);
@@ -82,8 +85,11 @@ pub fn render_grid_card(
     let job = app_state.active_jobs.get(&app.id);
     let menu_open = app_state.open_menu_app.as_deref() == Some(app.id.as_str());
     let is_launching = app_state.launching_apps.contains(&app.id);
+    // Inside the padding and the border.
+    let tagline = fit_lines(&app.tagline, 2, width - 34.0, 14.0, cx);
 
     card_shell(format!("card-{}", app.id), app, menu_open, cx)
+        .h(px(GRID_ROW))
         .p(px(16.))
         .flex()
         .flex_col()
@@ -127,7 +133,7 @@ pub fn render_grid_card(
                 .line_height(px(20.))
                 .text_color(c(TEXT_BODY))
                 .clip_lines(2)
-                .child(app.tagline.clone()),
+                .child(tagline),
         )
         .child(match job {
             Some(job) => render_job_bar(&app.id, job, "card", cx),
@@ -160,7 +166,7 @@ pub fn render_list_row(
     let is_launching = app_state.launching_apps.contains(&app.id);
 
     card_shell(format!("row-{}", app.id), app, menu_open, cx)
-        .h(px(68.))
+        .h(px(LIST_ROW))
         .pl(px(12.))
         .pr(px(10.))
         .flex()

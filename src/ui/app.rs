@@ -12,6 +12,7 @@ use super::{
     command_menu::CommandMenuState,
     home,
     jobs::{FinishedJob, JobOutcome, SpeedMeter},
+    markdown::BlockPlaces,
     modals, motion,
     theme::{
         BG_CANVAS, BG_PAGE, BG_SELECTED, BG_SURFACE_SOFT, BG_SURFACE_STRONG, FONT_MONO, FONT_UI,
@@ -36,11 +37,11 @@ use shelf::{
         installer,
         markdown::{MdBlock, parse_markdown_blocks},
         model::{
-            AppSource, AppStatus, Catalog, CatalogApp, InstallKind, InstalledApp, MotionMode,
+            AppSource, Catalog, CatalogApp, InstallKind, InstalledApp, MotionMode,
             PlatformSourceConfig, ReadmeCacheEntry, ReleaseCache, ReleaseInfo, RemovalSeverity,
             RemovedApp, RepoCache, RepoMetadata, SavedSourceFilter, SavedViewMode, ShelfConfig,
-            ShelfState, TargetOs, TaskPhase, TaskProgress, ThemeMode, compute_app_status,
-            format_bytes, is_update_available, is_valid_app_id, normalize_repo_slug, unix_now,
+            ShelfState, TargetOs, TaskPhase, TaskProgress, ThemeMode, format_bytes,
+            is_update_available, is_valid_app_id, normalize_repo_slug, unix_now,
         },
         self_update,
         storage::{self, PersonalShelfCacheMeta, StoragePaths},
@@ -48,8 +49,10 @@ use shelf::{
     platform,
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -311,6 +314,10 @@ pub enum WorkerEvent {
         res: Result<Catalog, String>,
         is_default_feed: bool,
     },
+    IconDamaged {
+        app_id: String,
+        path: PathBuf,
+    },
     PersonalShelfSynced {
         res: Result<PersonalShelfFetchOutcome, String>,
         attach_url: Option<String>,
@@ -372,6 +379,8 @@ pub struct ShelfApp {
     pub readme_errors: BTreeMap<String, String>,
     pub loading_readme_for: Option<String>,
     pub screenshots: BTreeMap<String, ShotGallery>,
+    /// Decoded screenshots of the open app page. Leaving the page frees them.
+    pub page_images: Option<(String, Entity<RetainAllImageCache>)>,
     pub base_catalog: Catalog,
     pub remote_catalog: Option<Catalog>,
     pub personal_synced_apps: Vec<CatalogApp>,
@@ -380,6 +389,10 @@ pub struct ShelfApp {
     pub personal_shelf_error: Option<String>,
     pub apps: Vec<CatalogApp>,
     pub categories: Vec<String>,
+    /// How many apps each entry of `categories` holds.
+    pub category_counts: Vec<usize>,
+    /// Per app, in `apps` order: what search looks through and its place by name.
+    list_index: Vec<ListEntry>,
     pub accent_cache: BTreeMap<String, Rgba>,
     pub cached_icons: BTreeMap<String, PathBuf>,
     pub icon_discovery_attempted: BTreeSet<String>,
@@ -396,8 +409,15 @@ pub struct ShelfApp {
     pub page_app: Option<String>,
     pub page_anim_gen: u64,
     pub page_scroll: ScrollHandle,
+    pub page_blocks: Rc<RefCell<BlockPlaces>>,
     pub shots_scroll: ScrollHandle,
     pub list_scroll: ScrollHandle,
+    /// Where the rows drawn in the last frame sit, so the keyboard can bring one into view.
+    drawn_rows: RefCell<DrawnRows>,
+    /// One handle per drawn row, in the order of `drawn_rows`.
+    row_focus: Vec<FocusHandle>,
+    /// The last list transition and when it began.
+    content_anim: Cell<(u64, Option<Instant>)>,
 
     pub search_input: Entity<InputState>,
     pub focus_handle: FocusHandle,
@@ -443,6 +463,25 @@ pub struct ShelfApp {
     last_theme_check: Option<Instant>,
 }
 
+struct ListEntry {
+    /// Name, tagline, author and category in lower case.
+    haystack: String,
+    name_rank: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DrawnRows {
+    /// From top to bottom, with a gap if the focused row was scrolled far away.
+    rows: Vec<usize>,
+    total: usize,
+    stride: f32,
+    /// Distance from the top of the scroll area to the first row, before scrolling.
+    top: f32,
+}
+
+/// More than a tall 4K screen shows at once.
+const MAX_DRAWN_ROWS: usize = 96;
+
 pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
     let outcome = std::rc::Rc::new(std::cell::RefCell::new(Ok(())));
     let startup = outcome.clone();
@@ -481,8 +520,8 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
         .detach();
 
         let startup_paths = StoragePaths::resolve(data_dir_override.as_deref(), None);
-        let startup_cfg = storage::load_config_safely(&startup_paths).value;
-        let saved_placement = startup_cfg.window_placement.clamped();
+        let config_load = storage::load_config_safely(&startup_paths);
+        let saved_placement = config_load.value.window_placement.clamped();
         let rect = Bounds::centered(
             None,
             size(
@@ -518,8 +557,9 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
                 ..Default::default()
             },
             move |window, cx| {
-                let data_override = data_dir_override.clone();
-                let view = cx.new(|cx| ShelfApp::new(data_override, window, cx));
+                let view = cx.new(|cx| {
+                    ShelfApp::new(data_dir_override, startup_paths, config_load, window, cx)
+                });
                 cx.new(|cx| Root::new(view, window, cx))
             },
         );
@@ -539,11 +579,11 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
 impl ShelfApp {
     fn new(
         data_dir_override: Option<PathBuf>,
+        initial_paths: StoragePaths,
+        config_load: storage::LoadOutcome<ShelfConfig>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_paths = StoragePaths::resolve(data_dir_override.as_deref(), None);
-        let config_load = storage::load_config_safely(&initial_paths);
         let config_load_failed = config_load.load_error.is_some();
         let config = config_load.value;
         let paths = initial_paths.with_apps_dir(config.apps_dir.as_deref());
@@ -573,7 +613,6 @@ impl ShelfApp {
         };
         let personal_shelf_etag = personal_meta.and_then(|m| m.etag);
 
-        let mut cached_icons = BTreeMap::new();
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps..."));
         cx.subscribe_in(
             &search_input,
@@ -584,6 +623,8 @@ impl ShelfApp {
                     if !input.read(cx).value().trim().is_empty() {
                         app.close_app_page();
                     }
+                    // A new search shows its best matches, not wherever the old list was scrolled.
+                    app.list_scroll.set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
@@ -619,6 +660,7 @@ impl ShelfApp {
             readme_errors: BTreeMap::new(),
             loading_readme_for: None,
             screenshots: BTreeMap::new(),
+            page_images: None,
             base_catalog,
             remote_catalog,
             personal_synced_apps,
@@ -627,6 +669,8 @@ impl ShelfApp {
             personal_shelf_error: None,
             apps: Vec::new(),
             categories: Vec::new(),
+            category_counts: Vec::new(),
+            list_index: Vec::new(),
             accent_cache: BTreeMap::new(),
             cached_icons: BTreeMap::new(),
             icon_discovery_attempted: BTreeSet::new(),
@@ -641,8 +685,14 @@ impl ShelfApp {
             page_app: None,
             page_anim_gen: 0,
             page_scroll: ScrollHandle::new(),
+            page_blocks: Rc::default(),
             shots_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
+            drawn_rows: RefCell::default(),
+            row_focus: (0..MAX_DRAWN_ROWS + home::FOCUS_ROWS)
+                .map(|_| cx.focus_handle())
+                .collect(),
+            content_anim: Cell::default(),
             search_input,
             focus_handle: cx.focus_handle(),
             open_menu_app: None,
@@ -684,16 +734,22 @@ impl ShelfApp {
         };
 
         app.rebuild_merged_apps();
-        for item in &app.apps {
-            if !is_valid_app_id(&item.id) {
-                continue;
-            }
-            let p = app.paths.icons_dir.join(format!("{}.png", item.id));
-            if p.exists() {
-                cached_icons.insert(item.id.clone(), p);
+        // One directory listing instead of one lookup per app.
+        for entry in std::fs::read_dir(&app.paths.icons_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "png")
+                && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+                && is_valid_app_id(id)
+            {
+                app.cached_icons.insert(id.to_string(), path);
             }
         }
-        app.cached_icons = cached_icons;
+
+        app.spawn_icon_check();
 
         let mut startup_warnings = Vec::new();
         if config_load.load_error.is_some() {
@@ -805,7 +861,7 @@ impl ShelfApp {
                     .timer(Duration::from_secs(15 * 60))
                     .await;
                 let alive = this.update(cx, |app, _| {
-                    app.start_check_all_updates_impl(true, true);
+                    app.start_check_all_updates_impl(false, true);
                     app.start_check_shelf_update();
                 });
                 if alive.is_err() {
@@ -959,6 +1015,15 @@ impl ShelfApp {
     }
 
     pub fn orphaned_installed_apps(&self) -> Vec<(InstalledApp, Option<RemovedApp>)> {
+        // Asked for on every frame, and almost always empty.
+        if self
+            .state
+            .installed
+            .keys()
+            .all(|id| self.accent_cache.contains_key(id))
+        {
+            return Vec::new();
+        }
         let removed =
             catalog::active_removed_apps(&self.base_catalog, self.remote_catalog.as_ref());
         catalog::orphaned_installed_apps(&self.apps, &self.state.installed, &removed)
@@ -985,15 +1050,16 @@ impl ShelfApp {
         if !self.config.enable_community_apps {
             self.source_filter = SourceFilter::All;
         }
-        let mut cats = BTreeSet::new();
+        let mut cats: BTreeMap<String, usize> = BTreeMap::new();
         let mut accents = BTreeMap::new();
         for app in &self.apps {
             if !app.category.trim().is_empty() {
-                cats.insert(app.category.clone());
+                *cats.entry(app.category.clone()).or_default() += 1;
             }
             accents.insert(app.id.clone(), parse_hex_rgb(&app.accent));
         }
-        self.categories = cats.into_iter().collect();
+        (self.categories, self.category_counts) = cats.into_iter().unzip();
+        self.list_index = build_list_index(&self.apps);
         self.accent_cache = accents;
         if let Some(selected_cat) = &self.category_filter
             && !self.categories.contains(selected_cat)
@@ -1018,9 +1084,10 @@ impl ShelfApp {
     }
 
     pub fn update_count(&self) -> usize {
-        self.apps
-            .iter()
-            .filter(|a| self.is_app_update_available(&a.id))
+        self.state
+            .installed
+            .keys()
+            .filter(|id| self.accent_cache.contains_key(*id) && self.is_app_update_available(id))
             .count()
     }
 
@@ -1036,7 +1103,7 @@ impl ShelfApp {
             .apps
             .iter()
             .enumerate()
-            .filter(|(_, app)| {
+            .filter(|(idx, app)| {
                 if self.tab == Tab::Installed && !self.state.installed.contains_key(&app.id) {
                     return false;
                 }
@@ -1065,48 +1132,32 @@ impl ShelfApp {
                 {
                     return false;
                 }
-                if !query.is_empty() {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        app.name, app.tagline, app.author, app.category
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(&query) {
-                        return false;
-                    }
-                }
-                true
+                query.is_empty() || self.list_index[*idx].haystack.contains(&query)
             })
             .map(|(idx, _)| idx)
             .collect();
 
-        indices.sort_by(|&ia, &ib| {
-            let a = &self.apps[ia];
-            let b = &self.apps[ib];
-            match self.sort_by {
-                SortBy::Name => a
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase()),
-                SortBy::Category => a
+        let by_name = |idx: usize| self.list_index[idx].name_rank;
+        match self.sort_by {
+            SortBy::Name => indices.sort_unstable_by_key(|&idx| by_name(idx)),
+            SortBy::Category => indices.sort_unstable_by(|&a, &b| {
+                self.apps[a]
                     .category
-                    .cmp(&b.category)
-                    .then_with(|| a.name.cmp(&b.name)),
-                SortBy::Status => {
-                    let rank = |id: &str| match compute_app_status(
-                        self.state.installed.get(id),
-                        self.release_cache.entries.get(id),
-                    ) {
-                        AppStatus::UpdateAvailable { .. } => 0,
-                        AppStatus::InstalledUpToDate(_) => 1,
-                        AppStatus::NotInstalled => 2,
-                    };
-                    rank(&a.id)
-                        .cmp(&rank(&b.id))
-                        .then_with(|| a.name.cmp(&b.name))
-                }
-            }
-        });
+                    .cmp(&self.apps[b].category)
+                    .then_with(|| by_name(a).cmp(&by_name(b)))
+            }),
+            SortBy::Status => indices.sort_by_cached_key(|&idx| {
+                let id = &self.apps[idx].id;
+                let rank = if self.is_app_update_available(id) {
+                    0
+                } else if self.state.installed.contains_key(id) {
+                    1
+                } else {
+                    2
+                };
+                (rank, by_name(idx))
+            }),
+        }
 
         indices
     }
@@ -1128,6 +1179,13 @@ impl Render for ShelfApp {
                     self.apply_theme(self.config.theme_mode, window, cx);
                 }
             }
+        }
+
+        if self.page_images.as_ref().map(|(id, _)| id) != self.page_app.as_ref() {
+            self.page_images = self
+                .page_app
+                .clone()
+                .map(|id| (id, RetainAllImageCache::new(cx)));
         }
 
         let dialog_open = !matches!(self.modal, ModalState::None);
@@ -1237,6 +1295,27 @@ impl Render for ShelfApp {
     }
 }
 
+fn build_list_index(apps: &[CatalogApp]) -> Vec<ListEntry> {
+    let names: Vec<String> = apps.iter().map(|a| a.name.to_ascii_lowercase()).collect();
+    let mut order: Vec<usize> = (0..apps.len()).collect();
+    order.sort_by(|&a, &b| names[a].cmp(&names[b]));
+    let mut ranks = vec![0; apps.len()];
+    for (rank, idx) in order.into_iter().enumerate() {
+        ranks[idx] = rank;
+    }
+    apps.iter()
+        .zip(ranks)
+        .map(|(app, name_rank)| ListEntry {
+            haystack: format!(
+                "{} {} {} {}",
+                app.name, app.tagline, app.author, app.category
+            )
+            .to_ascii_lowercase(),
+            name_rank,
+        })
+        .collect()
+}
+
 fn should_poll_theme(
     chrome_applied: bool,
     last_check: Option<Instant>,
@@ -1254,8 +1333,25 @@ fn should_poll_theme(
 
 #[cfg(test)]
 mod tests {
-    use super::should_poll_theme;
+    use super::{build_list_index, should_poll_theme};
+    use shelf::core::model::CatalogApp;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn list_index_ranks_names_without_caring_about_case() {
+        let app = |id: &str, name: &str| -> CatalogApp {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": name, "tagline": "Edits Text", "author": "Dev",
+                "category": "Editors", "accent": "#58A6FF",
+                "source": { "type": "github_release", "repo": "dev/tool" }
+            }))
+            .unwrap()
+        };
+        let index = build_list_index(&[app("a", "zed"), app("b", "Atom"), app("c", "atom")]);
+        let ranks: Vec<usize> = index.iter().map(|e| e.name_rank).collect();
+        assert_eq!(ranks, [2, 0, 1]);
+        assert_eq!(index[0].haystack, "zed edits text dev editors");
+    }
 
     #[test]
     fn theme_polling_is_throttled_after_initial_apply() {

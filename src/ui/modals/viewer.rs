@@ -59,6 +59,9 @@ pub(super) fn render_screenshot_viewer(
     };
 
     div()
+        .when_some(app.page_images.as_ref(), |el, (_, images)| {
+            el.image_cache(images.clone())
+        })
         .id("shot-viewer")
         .absolute()
         .inset_0()

@@ -1,5 +1,6 @@
 use super::{
-    github::{build_api_agent, build_download_agent, parse_expected_sha256},
+    app_files::keep_saved_files,
+    github::{api_agent, download_agent, parse_expected_sha256},
     model::{
         AppSource, CatalogApp, InstallKind, InstalledApp, ReleaseAsset, ReleaseInfo, ShelfConfig,
         TaskPhase, TaskProgress, sanitize_path_label, unix_now, validate_app_id, validate_filename,
@@ -14,7 +15,7 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     fs,
-    io::{Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{
@@ -24,7 +25,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Archives are read and written in pieces this big. Every write is a system call that virus
+/// scanners look at, so the default of 8 KB makes unpacking large apps slow.
+const ARCHIVE_BUFFER: usize = 256 * 1024;
 const MAX_ZIP_ENTRIES: usize = 10_000;
+const CLOSE_TO_UPDATE: &str = "Please close it before updating.";
+const CLOSE_TO_UNINSTALL: &str = "Close it and try uninstalling again.";
 const MAX_ZIP_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[cfg(windows)]
@@ -48,6 +54,10 @@ pub fn install_or_update_app(
         .as_ref()
         .ok_or_else(|| format!("No compatible Windows release asset found for {}", app.name))?;
     let asset_name = validate_filename(&asset.name)?;
+    if release.detected_kind.is_portable() {
+        // Said before the download, not after it.
+        ensure_closed(&paths.apps_dir.join(app_id), existing, &app.name)?;
+    }
 
     let stage_root = paths.staging_dir.join(format!("{app_id}-{}", unix_now()));
     fs::create_dir_all(&stage_root).map_err(|e| format!("Failed creating staging dir: {e}"))?;
@@ -153,6 +163,8 @@ pub fn install_staged_artifact(
                 .map_err(|e| format!("Failed staging executable: {e}"))?;
 
             let target_dir = paths.apps_dir.join(app_id);
+            ensure_closed(&target_dir, existing, &app.name)?;
+            keep_saved_files(&payload_dir, &target_dir, existing)?;
             atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
 
             InstalledApp {
@@ -194,6 +206,8 @@ pub fn install_staged_artifact(
             set_unix_executable(&staged_exe)?;
 
             let target_dir = paths.apps_dir.join(app_id);
+            ensure_closed(&target_dir, existing, &app.name)?;
+            keep_saved_files(&payload_dir, &target_dir, existing)?;
             atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
 
             InstalledApp {
@@ -234,6 +248,8 @@ pub fn install_staged_artifact(
             });
 
             let target_dir = paths.apps_dir.join(app_id);
+            ensure_closed(&target_dir, existing, &app.name)?;
+            keep_saved_files(&payload_dir, &target_dir, existing)?;
             atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
 
             InstalledApp {
@@ -306,6 +322,11 @@ pub fn install_staged_artifact(
             });
 
             let target_dir = paths.apps_dir.join(app_id);
+            // A signed macOS bundle must stay exactly as it came.
+            if !is_app_bundle {
+                ensure_closed(&target_dir, existing, &app.name)?;
+                keep_saved_files(&payload_dir, &target_dir, existing)?;
+            }
             atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
 
             InstalledApp {
@@ -839,6 +860,88 @@ fn old_dir_path(dir: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Refuses while any file of an app is in use. Windows lets the folder of a running program be
+/// renamed but not emptied, so without this check an app would lose only some of its files.
+fn ensure_not_running(dir: &Path, app_name: &str, retry: &str) -> Result<(), String> {
+    if has_file_in_use(dir) {
+        return Err(format!("{app_name} appears to be running. {retry}"));
+    }
+    Ok(())
+}
+
+/// The same before an update, also where the app was before the apps folder was changed in
+/// Settings, since its saved files are taken from there.
+fn ensure_closed(
+    target_dir: &Path,
+    existing: Option<&InstalledApp>,
+    app_name: &str,
+) -> Result<(), String> {
+    if let Some(app) = existing
+        && app.install_kind.is_portable()
+        && app.install_dir != target_dir
+    {
+        ensure_not_running(&app.install_dir, app_name, CLOSE_TO_UPDATE)?;
+    }
+    ensure_not_running(target_dir, app_name, CLOSE_TO_UPDATE)
+}
+
+/// Opens every file the way deleting it would, which changes nothing, and reports whether another
+/// program is in the way.
+#[cfg(windows)]
+fn has_file_in_use(dir: &Path) -> bool {
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if super::storage::is_symlink_or_reparse(&path) {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+            } else if is_in_use(&path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_in_use(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_DATA: u32 = 0x2;
+    const DELETE: u32 = 0x1_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    let open = || {
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_DATA | DELETE)
+            .open(path)
+    };
+    let mut tried = open();
+    // Windows refuses to open a read-only file this way before it looks at who is using it.
+    if let Err(err) = &tried
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+        && let Ok(meta) = fs::metadata(path)
+        && meta.permissions().readonly()
+    {
+        let mut writable = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false, reason = "put back below")]
+        writable.set_readonly(false);
+        if fs::set_permissions(path, writable).is_ok() {
+            tried = open();
+            let _ = fs::set_permissions(path, meta.permissions());
+        }
+    }
+    tried.is_err_and(|err| err.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+/// Elsewhere the files of a running program can be replaced and deleted safely.
+#[cfg(not(windows))]
+fn has_file_in_use(_dir: &Path) -> bool {
+    false
+}
+
 fn is_system_display_icon(path: &Path) -> bool {
     let normalized = path
         .to_string_lossy()
@@ -1042,7 +1145,8 @@ pub fn uninstall_app(
 
     if installed.install_kind.is_portable() {
         if installed.install_dir.exists() {
-            // Rename first so a locked running executable fails cleanly before deleting sibling files.
+            ensure_not_running(&installed.install_dir, app_name, CLOSE_TO_UNINSTALL)?;
+            // Renamed first, so a folder that can't be moved is left as it was.
             let trash = old_dir_path(&installed.install_dir);
             if trash.exists() {
                 let _ = fs::remove_dir_all(&trash);
@@ -1050,7 +1154,7 @@ pub fn uninstall_app(
             if let Err(err) = fs::rename(&installed.install_dir, &trash) {
                 if err.kind() == std::io::ErrorKind::PermissionDenied {
                     return Err(format!(
-                        "{app_name} appears to be running. Close it and try uninstalling again."
+                        "{app_name} appears to be running. {CLOSE_TO_UNINSTALL}"
                     ));
                 }
                 return Err(format!(
@@ -1096,7 +1200,7 @@ pub fn uninstall_app(
     Ok(())
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+pub(super) fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(&mut out, "{b:02x}");
@@ -1116,7 +1220,7 @@ pub(crate) fn download_file_with_hash(
     }
     let (url, use_octet_stream) = super::github::resolve_asset_download(asset, token);
     super::github::validate_https_url(url)?;
-    let agent = build_download_agent();
+    let agent = download_agent();
     let mut req = agent
         .get(url)
         .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")));
@@ -1238,7 +1342,7 @@ pub fn verify_remote_checksum(
 ) -> Result<(), String> {
     let (url, use_octet_stream) = super::github::resolve_asset_download(checksum_asset, token);
     super::github::validate_https_url(url)?;
-    let agent = build_api_agent();
+    let agent = api_agent();
     let mut req = agent
         .get(url)
         .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")));
@@ -1260,9 +1364,7 @@ pub fn verify_remote_checksum(
         return Err(format!("Checksum download HTTP {}", resp.status().as_u16()));
     }
 
-    let text = resp
-        .body_mut()
-        .read_to_string()
+    let text = super::github::read_text(&mut resp, super::github::MAX_TEXT_BYTES)
         .map_err(|e| format!("Failed reading checksum file: {e}"))?;
 
     verify_checksum_text(&text, &checksum_asset.name, target_filename, computed_sha)
@@ -1330,6 +1432,7 @@ fn extract_zip_safe_with_limits(
     fs::create_dir_all(dest).map_err(|e| format!("Failed creating extract dir: {e}"))?;
     let file = fs::File::open(zip_path)
         .map_err(|e| format!("Failed opening archive {}: {e}", zip_path.display()))?;
+    let file = BufReader::with_capacity(ARCHIVE_BUFFER, file);
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("Invalid ZIP archive {}: {e}", zip_path.display()))?;
 
@@ -1400,13 +1503,9 @@ fn extract_zip_safe_with_limits(
             }
             #[cfg(unix)]
             let unix_mode = entry.unix_mode();
-            let mut out_file = fs::File::create(&out_path)
-                .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
             let remaining = max_total_bytes.saturating_sub(total_written);
-            let copied = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out_file)
-                .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+            let copied = write_entry(entry.take(remaining.saturating_add(1)), &out_path)?;
             if copied > remaining {
-                drop(out_file);
                 let _ = fs::remove_file(&out_path);
                 return Err(format!(
                     "Rejected ZIP archive exceeding extracted size limit ({max_total_bytes} bytes)"
@@ -1422,6 +1521,15 @@ fn extract_zip_safe_with_limits(
     }
 
     Ok(())
+}
+
+fn write_entry(mut entry: impl Read, out_path: &Path) -> Result<u64, String> {
+    let file = fs::File::create(out_path)
+        .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
+    let mut out = BufWriter::with_capacity(ARCHIVE_BUFFER, file);
+    std::io::copy(&mut entry, &mut out)
+        .and_then(|copied| out.flush().map(|()| copied))
+        .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))
 }
 
 /// Safely extracts a `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`, or `.tar.zst` archive into `dest`.
@@ -1442,14 +1550,14 @@ fn extract_tar_safe_with_limits(
         .to_ascii_lowercase();
     let file = fs::File::open(archive_path)
         .map_err(|e| format!("Failed opening archive {}: {e}", archive_path.display()))?;
+    let mut file = BufReader::with_capacity(ARCHIVE_BUFFER, file);
 
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let dec = flate2::read::GzDecoder::new(file);
+        let dec = flate2::bufread::GzDecoder::new(file);
         extract_tar_reader_safe(dec, dest, max_entries, max_total_bytes)
     } else if lower.ends_with(".tar.xz") {
-        let mut reader = std::io::BufReader::new(file);
         let mut decompressed = Vec::new();
-        lzma_rs::xz_decompress(&mut reader, &mut decompressed)
+        lzma_rs::xz_decompress(&mut file, &mut decompressed)
             .map_err(|e| format!("Failed decompressing XZ archive: {e}"))?;
         extract_tar_reader_safe(
             std::io::Cursor::new(decompressed),
@@ -1519,14 +1627,9 @@ fn extract_tar_reader_safe<R: Read>(
                 }
                 #[cfg(unix)]
                 let unix_mode = entry.header().mode().ok();
-                let mut out_file = fs::File::create(&out_path)
-                    .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
                 let remaining = max_total_bytes.saturating_sub(total_written);
-                let copied =
-                    std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out_file)
-                        .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+                let copied = write_entry(entry.take(remaining.saturating_add(1)), &out_path)?;
                 if copied > remaining {
-                    drop(out_file);
                     let _ = fs::remove_file(&out_path);
                     return Err(format!(
                         "Rejected TAR archive exceeding extracted size limit ({max_total_bytes} bytes)"
@@ -1631,6 +1734,7 @@ pub fn atomic_swap_dir(
         });
     }
 
+    ensure_not_running(target_dir, app_name, CLOSE_TO_UPDATE)?;
     let backup = old_dir_path(target_dir);
     if backup.exists() {
         let _ = fs::remove_dir_all(&backup);
@@ -1639,7 +1743,7 @@ pub fn atomic_swap_dir(
     if let Err(err) = fs::rename(target_dir, &backup) {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             return Err(format!(
-                "{app_name} appears to be running. Please close it before updating."
+                "{app_name} appears to be running. {CLOSE_TO_UPDATE}"
             ));
         }
         return Err(format!(
@@ -2345,6 +2449,84 @@ mod tests {
         assert!(atomic_swap_dir(&missing, &target, "App").is_err());
         assert_eq!(fs::read(target.join("ver.txt")).unwrap(), b"v2");
         assert!(!old_dir_path(&target).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_app_is_left_whole_by_updates_and_removals() {
+        use std::process::Stdio;
+        let tmp = TempDir::new().unwrap();
+        let install_dir = tmp.path().join("app");
+        let payload = tmp.path().join("payload");
+        fs::create_dir_all(install_dir.join("data")).unwrap();
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("new.txt"), b"v2").unwrap();
+        // Sorts before the program, so it would be the first file to go.
+        fs::write(install_dir.join("a.txt"), b"v1").unwrap();
+        fs::write(install_dir.join("data").join("b.txt"), b"v1").unwrap();
+        let exe = install_dir.join("run.exe");
+        let system = std::env::var_os("SystemRoot").unwrap();
+        fs::copy(PathBuf::from(system).join("System32\\cmd.exe"), &exe).unwrap();
+        let shortcut = tmp.path().join("App.lnk");
+        fs::write(&shortcut, b"lnk").unwrap();
+        let installed = InstalledApp {
+            id: "app".into(),
+            version: "1.0.0".into(),
+            install_kind: InstallKind::PortableZip,
+            install_dir: install_dir.clone(),
+            executable_path: exe.clone(),
+            uninstall_command: None,
+            sha256: None,
+            shortcuts: vec![shortcut.clone()],
+            installed_at_unix: 0,
+            name: None,
+            author: None,
+            repo: None,
+            was_community: false,
+        };
+        let untouched = || {
+            install_dir.join("a.txt").exists()
+                && install_dir.join("data").join("b.txt").exists()
+                && exe.exists()
+                && shortcut.exists()
+                && payload.join("new.txt").exists()
+                && !old_dir_path(&install_dir).exists()
+        };
+
+        let read_only = || fs::metadata(&exe).unwrap().permissions().readonly();
+        for locked in [false, true] {
+            let mut permissions = fs::metadata(&exe).unwrap().permissions();
+            permissions.set_readonly(locked);
+            fs::set_permissions(&exe, permissions).unwrap();
+            // Waits for input that never comes.
+            let mut running = Command::new(&exe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let removed = uninstall_app("App", &installed, |_| {});
+            let whole_after_removal = untouched();
+            let updated = atomic_swap_dir(&payload, &install_dir, "App");
+            // The apps folder was changed in Settings, so the new version goes elsewhere.
+            let moved = ensure_closed(&tmp.path().join("new"), Some(&installed), "App");
+            let whole_after_update = untouched();
+            running.kill().unwrap();
+            running.wait().unwrap();
+            assert!(removed.unwrap_err().contains("appears to be running"));
+            assert!(whole_after_removal);
+            assert!(updated.unwrap_err().contains("appears to be running"));
+            assert!(moved.unwrap_err().contains("appears to be running"));
+            assert!(whole_after_update);
+            assert_eq!(read_only(), locked);
+        }
+        ensure_closed(&tmp.path().join("new"), Some(&installed), "App").unwrap();
+        assert!(read_only());
+
+        // Once it is closed, both work.
+        atomic_swap_dir(&payload, &install_dir, "App").unwrap();
+        assert!(install_dir.join("new.txt").exists());
+        uninstall_app("App", &installed, |_| {}).unwrap();
+        assert!(!install_dir.exists() && !shortcut.exists());
     }
 
     #[test]

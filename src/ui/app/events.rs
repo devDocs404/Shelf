@@ -30,6 +30,8 @@ impl ShelfApp {
                     self.loading_readme_for = None;
                 }
                 match outcome {
+                    // Asked for before the app was pointed at another repository.
+                    Ok(Some(entry)) if !self.is_readme_of(&app_id, &entry) => {}
                     Ok(Some(entry)) => {
                         self.readme_errors.remove(&app_id);
                         let _ = storage::save_readme_cache(&self.paths, &app_id, &entry);
@@ -173,6 +175,12 @@ impl ShelfApp {
                         let _ = self.persist_config();
                     }
                 }
+            }
+            WorkerEvent::IconDamaged { app_id, path } => {
+                // GPUI remembers that the picture could not be drawn.
+                ImageSource::from(path).remove_asset(cx);
+                self.cached_icons.remove(&app_id);
+                self.spawn_icon_fetches();
             }
             WorkerEvent::IconFetchFailed { app_id } => {
                 self.icon_fetches_in_flight.remove(&app_id);

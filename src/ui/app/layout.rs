@@ -338,7 +338,8 @@ impl ShelfApp {
         {
             let viewport_w: f32 = window.viewport_size().width.into();
             let content_w = viewport_w - home::sidebar_width(viewport_w) - 56.0;
-            return self.render_app_page(app, content_w, cx);
+            let height: f32 = window.viewport_size().height.into();
+            return self.render_app_page(app, content_w, height, cx);
         }
         let indices = self.filtered_app_indices(cx);
         let query = self
@@ -368,7 +369,13 @@ impl ShelfApp {
         let cols = home::grid_columns(content_w);
         let visible = indices.len() + orphans.len();
 
-        let body = div()
+        let featured = self
+            .featured_app(viewport.height.into(), cx)
+            .map(|app| self.render_featured(app, content_w, cx).into_any_element());
+        let update_strip = self.render_update_strip(cx);
+        // Parts drawn above the rows, counting the heading.
+        let mut above = 1 + usize::from(featured.is_some()) + usize::from(update_strip.is_some());
+        let mut body = div()
             .id("apps-scroll-area")
             .flex_1()
             .min_h_0()
@@ -383,11 +390,8 @@ impl ShelfApp {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .children(
-                self.featured_app(viewport.height.into(), cx)
-                    .map(|app| self.render_featured(app, content_w, cx)),
-            )
-            .children(self.render_update_strip(cx))
+            .children(featured)
+            .children(update_strip)
             .child(self.render_section_header(visible, home::uses_rail(viewport_w), cx));
 
         if visible == 0 {
@@ -403,18 +407,6 @@ impl ShelfApp {
                 .child(self.render_empty_state(has_hidden, cx))
                 .into_any_element();
         }
-
-        let mut list_container =
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(if self.view_mode == ViewMode::Grid {
-                    px(16.)
-                } else {
-                    px(8.)
-                });
 
         if !orphans.is_empty() {
             let count = orphans.len();
@@ -434,62 +426,156 @@ impl ShelfApp {
             for (installed, tombstone) in orphans {
                 section = section.child(self.render_orphaned_app_row(installed, tombstone, cx));
             }
-            list_container = list_container.child(section);
+            body = body.child(section);
+            above += 1;
         }
+
+        let (row_height, gap, per_row) = match self.view_mode {
+            ViewMode::Grid => (home::GRID_ROW, home::GRID_GAP, cols),
+            ViewMode::List => (home::LIST_ROW, home::LIST_GAP, 1),
+        };
+        let stride = row_height + gap;
+        let card_width = (content_w - gap * (per_row as f32 - 1.0)) / per_row as f32;
+        let row_count = indices.len().div_ceil(per_row);
+        // Measured in the last frame. Only the rows near the screen are built.
+        let area_top = self.list_scroll.bounds().top();
+        let top: f32 = self
+            .list_scroll
+            .bounds_for_item(above)
+            .map_or(px(0.), |bounds| bounds.top() - area_top)
+            .into();
+        let scrolled: f32 = self.list_scroll.offset().y.into();
+        let mut drawn =
+            home::rows_to_draw(row_count, stride, top + scrolled, viewport.height.into());
+        drawn.end = drawn.end.min(drawn.start + MAX_DRAWN_ROWS);
+        let focused = self.focused_row(window, cx).map(|(_, row)| row);
+        let runs = home::rows_with_focus(drawn.clone(), focused, row_count);
+        self.drawn_rows.replace(DrawnRows {
+            rows: runs.iter().cloned().flatten().collect(),
+            total: row_count,
+            stride,
+            top,
+        });
 
         let anim_gen = self.content_anim_gen;
-        match self.view_mode {
-            ViewMode::Grid => {
-                for (row_idx, row_indices) in indices.chunks(cols).enumerate() {
-                    let mut row = div().w_full().min_w_0().flex().flex_row().gap(px(16.));
-                    for &app_idx in row_indices {
-                        let app = &self.apps[app_idx];
-                        let card_el = card::render_grid_card(self, app, cx);
-                        row = row.child(div().flex_1().min_w_0().child(card_el));
-                    }
-                    for _ in row_indices.len()..cols {
-                        row = row.child(div().flex_1().min_w_0());
-                    }
-                    let row_el: AnyElement = if anim_gen > 0 {
-                        row.with_animation(
-                            ElementId::Name(format!("row-wave-{anim_gen}-{row_idx}").into()),
-                            motion::timed(380, motion::linear),
-                            move |el, raw_t| {
-                                let t = motion::stagger_t(raw_t, row_idx, 5);
-                                el.opacity(t).mt(px((1.0 - t) * 14.0))
-                            },
-                        )
-                        .into_any_element()
-                    } else {
-                        row.into_any_element()
-                    };
-                    list_container = list_container.child(row_el);
-                }
+        let entering = self.list_is_entering(anim_gen);
+        let mut render_row = |slot: usize, row_idx: usize| {
+            let start = row_idx * per_row;
+            let apps = &indices[start..(start + per_row).min(indices.len())];
+            let mut row = div()
+                .track_focus(&self.row_focus[slot])
+                .w_full()
+                .h(px(row_height))
+                .flex_shrink_0()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .gap(px(gap));
+            for &app_idx in apps {
+                let app = &self.apps[app_idx];
+                let card = match self.view_mode {
+                    ViewMode::Grid => card::render_grid_card(self, app, card_width, cx),
+                    ViewMode::List => card::render_list_row(self, app, content_w, cx),
+                };
+                row = row.child(div().flex_1().min_w_0().child(card));
             }
-            ViewMode::List => {
-                for (row_idx, &app_idx) in indices.iter().enumerate() {
-                    let app = &self.apps[app_idx];
-                    let row_el = card::render_list_row(self, app, content_w, cx);
-                    let wrapped: AnyElement = if anim_gen > 0 {
-                        row_el
-                            .with_animation(
-                                ElementId::Name(format!("row-wave-{anim_gen}-{row_idx}").into()),
-                                motion::timed(380, motion::linear),
-                                move |el, raw_t| {
-                                    let t = motion::stagger_t(raw_t, row_idx, 5);
-                                    el.opacity(t).mt(px((1.0 - t) * 14.0))
-                                },
-                            )
-                            .into_any_element()
-                    } else {
-                        row_el.into_any_element()
-                    };
-                    list_container = list_container.child(wrapped);
-                }
+            for _ in apps.len()..per_row {
+                row = row.child(div().flex_1().min_w_0());
             }
+            if anim_gen == 0 {
+                return row.into_any_element();
+            }
+            // The wrapper stays once a transition is over: taking it away would give every card a
+            // new identity and drop the keyboard focus. Rows scrolled into view just appear.
+            row.with_animation(
+                ElementId::Name(format!("row-wave-{anim_gen}-{row_idx}").into()),
+                motion::timed(if entering { 380 } else { 1 }, motion::linear),
+                move |el, raw_t| {
+                    if !entering {
+                        return el;
+                    }
+                    let t = motion::stagger_t(raw_t, row_idx.saturating_sub(drawn.start), 5);
+                    el.opacity(t).mt(px((1.0 - t) * 14.0))
+                },
+            )
+            .into_any_element()
+        };
+        let mut slot = 0;
+        let mut blocks = Vec::new();
+        for run in runs {
+            let mut block = div()
+                .absolute()
+                .top(px(run.start as f32 * stride))
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .gap(px(gap));
+            for row_idx in run {
+                block = block.child(render_row(slot, row_idx));
+                slot += 1;
+            }
+            blocks.push(block);
         }
+        let list = div()
+            .relative()
+            .w_full()
+            .h(px((row_count as f32 * stride - gap).max(0.0)))
+            .flex_shrink_0()
+            .children(blocks);
+        body.child(list).into_any_element()
+    }
 
-        body.child(list_container).into_any_element()
+    /// Whether the list changed so recently that its rows are still sliding in.
+    fn list_is_entering(&self, anim_gen: u64) -> bool {
+        const ENTRANCE: Duration = Duration::from_millis(600);
+        let (seen, mut since) = self.content_anim.get();
+        if seen != anim_gen {
+            since = Some(Instant::now());
+            self.content_anim.set((anim_gen, since));
+        }
+        since.is_some_and(|start| start.elapsed() < ENTRANCE)
+    }
+
+    /// The drawn row holding the keyboard focus: its place among the drawn rows and in the list.
+    fn focused_row(&self, window: &Window, cx: &App) -> Option<(usize, usize)> {
+        let drawn = self.drawn_rows.borrow();
+        drawn
+            .rows
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(slot, _)| self.row_focus[*slot].contains_focused(window, cx))
+    }
+
+    /// Whether a row next to the focused one is not drawn yet. That only happens when keys arrive
+    /// faster than frames, and moving on would jump out of the list.
+    pub(super) fn focus_waits_for_rows(&self, window: &Window, cx: &App) -> bool {
+        let Some((slot, row)) = self.focused_row(window, cx) else {
+            return false;
+        };
+        let drawn = self.drawn_rows.borrow();
+        let above_missing = row > 0 && (slot == 0 || drawn.rows[slot - 1] + 1 != row);
+        let below_missing = row + 1 < drawn.total && drawn.rows.get(slot + 1) != Some(&(row + 1));
+        above_missing || below_missing
+    }
+
+    /// Scrolls the list so the row holding the keyboard focus is on screen.
+    pub(super) fn reveal_focused_row(&self, window: &Window, cx: &App) {
+        let Some((_, row)) = self.focused_row(window, cx) else {
+            return;
+        };
+        let drawn = self.drawn_rows.borrow();
+        let area: f32 = self.list_scroll.bounds().size.height.into();
+        let mut offset = self.list_scroll.offset();
+        let y = home::scroll_to_show(
+            offset.y.into(),
+            drawn.top + row as f32 * drawn.stride,
+            drawn.stride,
+            area,
+        );
+        offset.y = px(y);
+        self.list_scroll.set_offset(offset);
     }
 
     pub(super) fn render_orphaned_app_row(

@@ -5,15 +5,20 @@ use super::*;
 impl ShelfApp {
     pub fn cache_readme(&mut self, app_id: String, entry: ReadmeCacheEntry) {
         let blocks = parse_markdown_blocks(&entry.content, &entry.repo);
+        self.page_blocks = Rc::default();
         self.readme_blocks_cache.insert(app_id.clone(), blocks);
         self.readme_cache.insert(app_id, entry);
     }
 
     pub fn cache_release(&mut self, app_id: String, info: ReleaseInfo) {
-        let blocks = parse_markdown_blocks(info.release_notes.trim(), &info.repo);
-        self.release_notes_blocks_cache
-            .insert(app_id.clone(), blocks);
-        self.release_cache.entries.insert(app_id, info);
+        // Notes are only read on the app's page, so they are parsed when it opens.
+        self.page_blocks = Rc::default();
+        self.release_notes_blocks_cache.remove(&app_id);
+        let on_screen = self.page_app.as_deref() == Some(app_id.as_str());
+        self.release_cache.entries.insert(app_id.clone(), info);
+        if on_screen {
+            self.ensure_release_notes_cached(&app_id);
+        }
     }
 
     pub fn ensure_release_notes_cached(&mut self, app_id: &str) {
@@ -26,11 +31,32 @@ impl ShelfApp {
         }
     }
 
+    /// Whether a README belongs to the repository the app uses now.
+    pub fn is_readme_of(&self, app_id: &str, entry: &ReadmeCacheEntry) -> bool {
+        self.apps
+            .iter()
+            .find(|app| app.id == app_id)
+            .and_then(|app| normalize_repo_slug(app.source.repo()).ok())
+            .is_some_and(|slug| entry.repo.eq_ignore_ascii_case(&slug))
+    }
+
     pub fn fetch_readme_for_app(&mut self, app_id: String) {
         self.readme_errors.remove(&app_id);
 
+        // The app may have been pointed at another repository since.
+        let outdated = self
+            .readme_cache
+            .get(&app_id)
+            .is_some_and(|entry| !self.is_readme_of(&app_id, entry));
+        if outdated {
+            self.readme_cache.remove(&app_id);
+            self.readme_blocks_cache.remove(&app_id);
+            self.screenshots.remove(&app_id);
+            self.page_blocks = Rc::default();
+        }
         if !self.readme_cache.contains_key(&app_id)
             && let Some(disk_entry) = storage::load_readme_cache(&self.paths, &app_id)
+            && self.is_readme_of(&app_id, &disk_entry)
         {
             self.cache_readme(app_id.clone(), disk_entry);
         }
@@ -44,8 +70,12 @@ impl ShelfApp {
         };
         let repo = app.source.repo().to_string();
         let cached = self.readme_cache.get(&app_id).cloned();
-        if cached.is_none() {
-            self.loading_readme_for = Some(app_id.clone());
+        match &cached {
+            Some(entry) if unix_now().saturating_sub(entry.checked_at_unix) < README_FRESH_SECS => {
+                return;
+            }
+            Some(_) => {}
+            None => self.loading_readme_for = Some(app_id.clone()),
         }
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
@@ -79,9 +109,23 @@ impl ShelfApp {
         });
     }
 
+    /// Finds icons that were cut short, say by a power cut, so they are fetched again.
+    pub(super) fn spawn_icon_check(&self) {
+        let icons = self.cached_icons.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for (app_id, path) in icons {
+                if github::is_damaged_png(&path) && std::fs::remove_file(&path).is_ok() {
+                    let _ = tx.send(WorkerEvent::IconDamaged { app_id, path });
+                }
+            }
+        });
+    }
+
     pub fn spawn_icon_fetches(&mut self) {
         let tasks = plan_icon_fetches(
             &self.apps,
+            &self.cached_icons,
             &self.paths.icons_dir,
             &mut self.icon_fetches_in_flight,
             &mut self.icon_discovery_attempted,
@@ -91,8 +135,8 @@ impl ShelfApp {
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let api_agent = github::build_api_agent();
-            let probe_agent = github::build_icon_probe_agent();
+            let api_agent = github::api_agent();
+            let probe_agent = github::icon_probe_agent();
             run_bounded_queue(&tasks, MAX_CONCURRENT_NET_WORKERS, |task| {
                 let outcome = match &task.kind {
                     IconFetchKind::DirectUrl(url) => {
@@ -185,14 +229,13 @@ impl ShelfApp {
             self.syncing_catalog,
             self.checking_updates,
             &self.apps,
+            &self.state.installed,
             &removed_apps,
             &self.release_cache,
             &self.repo_cache,
             unix_now(),
         );
 
-        let release_cache = self.release_cache.clone();
-        let repo_cache = self.repo_cache.clone();
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
 
@@ -218,38 +261,43 @@ impl ShelfApp {
             });
         }
 
-        let apps_to_check = plan.apps_to_check;
-        if apps_to_check.is_empty() {
+        let checks = plan.checks;
+        if checks.is_empty() {
             return;
         }
 
         self.checking_updates = true;
         self.failed_checks.clear();
         std::thread::spawn(move || {
-            let agent = github::build_api_agent();
-            run_bounded_queue(&apps_to_check, MAX_CONCURRENT_NET_WORKERS, |app| {
-                let cached_rel = release_cache.entries.get(&app.id);
-                let cached_repo = repo_cache.entries.get(&app.id);
+            let agent = github::api_agent();
+            run_bounded_queue(&checks, MAX_CONCURRENT_NET_WORKERS, |check| {
                 let tok = token.as_deref();
-                let rel_res =
-                    github::fetch_latest_release_with_agent(&agent, &app.source, cached_rel, tok)
-                        .map(|o| o.into_info());
-                let _ = tx.send(WorkerEvent::ReleaseChecked {
-                    app_id: app.id.clone(),
-                    outcome: rel_res,
-                });
-
-                let repo_res = github::fetch_repo_metadata_with_agent(
-                    &agent,
-                    app.source.repo(),
-                    cached_repo,
-                    tok,
-                )
-                .map(|o| o.into_meta());
-                let _ = tx.send(WorkerEvent::RepoMetadataChecked {
-                    app_id: app.id.clone(),
-                    outcome: repo_res,
-                });
+                if check.release {
+                    let outcome = github::fetch_latest_release_with_agent(
+                        &agent,
+                        &check.source,
+                        check.cached_release.as_ref(),
+                        tok,
+                    )
+                    .map(|o| o.into_info());
+                    let _ = tx.send(WorkerEvent::ReleaseChecked {
+                        app_id: check.app_id.clone(),
+                        outcome,
+                    });
+                }
+                if check.repo {
+                    let outcome = github::fetch_repo_metadata_with_agent(
+                        &agent,
+                        check.source.repo(),
+                        check.cached_repo.as_ref(),
+                        tok,
+                    )
+                    .map(|o| o.into_meta());
+                    let _ = tx.send(WorkerEvent::RepoMetadataChecked {
+                        app_id: check.app_id.clone(),
+                        outcome,
+                    });
+                }
             });
             let _ = tx.send(WorkerEvent::AllChecksFinished);
         });
@@ -275,7 +323,7 @@ impl ShelfApp {
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let agent = github::build_api_agent();
+            let agent = github::api_agent();
             let rel_res = github::fetch_latest_release_with_agent(
                 &agent,
                 &app.source,
@@ -370,13 +418,15 @@ struct IconFetchTask {
 
 fn plan_icon_fetches(
     apps: &[CatalogApp],
+    cached: &BTreeMap<String, PathBuf>,
     icons_dir: &Path,
     in_flight: &mut BTreeSet<String>,
     discovery_attempted: &mut BTreeSet<String>,
 ) -> Vec<IconFetchTask> {
     let mut tasks = Vec::new();
     for app in apps {
-        if !is_valid_app_id(&app.id) || in_flight.contains(&app.id) {
+        if cached.contains_key(&app.id) || !is_valid_app_id(&app.id) || in_flight.contains(&app.id)
+        {
             continue;
         }
         let dest = icons_dir.join(format!("{}.png", app.id));
@@ -432,10 +482,28 @@ pub(in crate::ui) fn run_bounded_queue<T: Sync, F: Fn(&T) + Sync>(
     });
 }
 
+/// How old an answer from GitHub may be before Shelf asks again on its own. Without a token
+/// GitHub allows 60 requests an hour, so apps the user has come first. Refresh ignores all this.
+const INSTALLED_FRESH_SECS: u64 = 14 * 60;
+const CATALOG_FRESH_SECS: u64 = 60 * 60;
+/// Stars, licence and description.
+const REPO_FRESH_SECS: u64 = 6 * 60 * 60;
+const README_FRESH_SECS: u64 = 10 * 60;
+
+#[derive(Debug)]
+struct AppCheck {
+    app_id: String,
+    source: AppSource,
+    release: bool,
+    repo: bool,
+    cached_release: Option<ReleaseInfo>,
+    cached_repo: Option<RepoMetadata>,
+}
+
 #[derive(Debug, Default)]
 struct RefreshPlan {
     start_remote_sync: bool,
-    apps_to_check: Vec<CatalogApp>,
+    checks: Vec<AppCheck>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -446,38 +514,54 @@ fn plan_refresh_work(
     syncing_catalog: bool,
     checking_updates: bool,
     apps: &[CatalogApp],
+    installed: &BTreeMap<String, InstalledApp>,
     removed_apps: &[RemovedApp],
     release_cache: &ReleaseCache,
     repo_cache: &RepoCache,
     now: u64,
 ) -> RefreshPlan {
-    const STARTUP_FRESHNESS_SECS: u64 = 15 * 60;
     let start_remote_sync = sync_remote && enable_community_apps && !syncing_catalog;
-    let apps_to_check = if checking_updates {
-        Vec::new()
-    } else {
-        apps.iter()
-            .filter(|app| {
-                if !app.user_added && catalog::is_app_tombstoned(removed_apps, &app.id) {
-                    return false;
-                }
-                if force {
-                    return true;
-                }
-                let rel_fresh = release_cache.entries.get(&app.id).is_some_and(|r| {
-                    now.saturating_sub(r.checked_at_unix) < STARTUP_FRESHNESS_SECS
+    let mut checks = Vec::new();
+    if !checking_updates {
+        for app in apps {
+            if !app.user_added && catalog::is_app_tombstoned(removed_apps, &app.id) {
+                continue;
+            }
+            let release_limit = if installed.contains_key(&app.id) {
+                INSTALLED_FRESH_SECS
+            } else {
+                CATALOG_FRESH_SECS
+            };
+            // An answer about another repository says nothing about this app.
+            let slug = normalize_repo_slug(app.source.repo()).unwrap_or_default();
+            let cached_release = release_cache
+                .entries
+                .get(&app.id)
+                .filter(|r| r.repo.eq_ignore_ascii_case(&slug));
+            let cached_repo = repo_cache
+                .entries
+                .get(&app.id)
+                .filter(|m| m.repo.eq_ignore_ascii_case(&slug));
+            let is_due = |checked_at: Option<u64>, limit: u64| {
+                force || checked_at.is_none_or(|at| now.saturating_sub(at) >= limit)
+            };
+            let release = is_due(cached_release.map(|r| r.checked_at_unix), release_limit);
+            let repo = is_due(cached_repo.map(|m| m.checked_at_unix), REPO_FRESH_SECS);
+            if release || repo {
+                checks.push(AppCheck {
+                    app_id: app.id.clone(),
+                    source: app.source.clone(),
+                    release,
+                    repo,
+                    cached_release: cached_release.filter(|_| release).cloned(),
+                    cached_repo: cached_repo.filter(|_| repo).cloned(),
                 });
-                let repo_fresh = repo_cache.entries.get(&app.id).is_some_and(|m| {
-                    now.saturating_sub(m.checked_at_unix) < STARTUP_FRESHNESS_SECS
-                });
-                !(rel_fresh && repo_fresh)
-            })
-            .cloned()
-            .collect()
-    };
+            }
+        }
+    }
     RefreshPlan {
         start_remote_sync,
-        apps_to_check,
+        checks,
     }
 }
 
@@ -566,13 +650,14 @@ mod tests {
             false,
             false,
             std::slice::from_ref(&app),
+            &BTreeMap::new(),
             &[],
             &rel_cache,
             &repo_cache,
             now,
         );
         assert!(startup.start_remote_sync);
-        assert!(startup.apps_to_check.is_empty());
+        assert!(startup.checks.is_empty());
 
         // Follow-up after RemoteCatalogSynced must never schedule another remote catalog sync.
         let after_sync = plan_refresh_work(
@@ -582,13 +667,14 @@ mod tests {
             false,
             false,
             std::slice::from_ref(&app),
+            &BTreeMap::new(),
             &[],
             &rel_cache,
             &repo_cache,
             now,
         );
         assert!(!after_sync.start_remote_sync);
-        assert!(after_sync.apps_to_check.is_empty());
+        assert!(after_sync.checks.is_empty());
 
         // Duplicate sync while in-flight is suppressed.
         let inflight = plan_refresh_work(
@@ -598,6 +684,7 @@ mod tests {
             true,
             false,
             std::slice::from_ref(&app),
+            &BTreeMap::new(),
             &[],
             &rel_cache,
             &repo_cache,
@@ -615,14 +702,15 @@ mod tests {
             false,
             false,
             &apps,
+            &BTreeMap::new(),
             &[],
             &rel_cache,
             &repo_cache,
             now,
         );
         assert!(!after_new.start_remote_sync);
-        assert_eq!(after_new.apps_to_check.len(), 1);
-        assert_eq!(after_new.apps_to_check[0].id, "newtool");
+        assert_eq!(after_new.checks.len(), 1);
+        assert_eq!(after_new.checks[0].app_id, "newtool");
 
         // No app checks are scheduled while checking_updates is already true.
         let busy = plan_refresh_work(
@@ -632,13 +720,14 @@ mod tests {
             false,
             true,
             &apps,
+            &BTreeMap::new(),
             &[],
             &rel_cache,
             &repo_cache,
             now,
         );
         assert!(!busy.start_remote_sync);
-        assert!(busy.apps_to_check.is_empty());
+        assert!(busy.checks.is_empty());
 
         // Tombstoned Community apps are excluded from update checks even when forced.
         let removed = vec![shelf::core::model::RemovedApp {
@@ -654,13 +743,63 @@ mod tests {
             false,
             false,
             &apps,
+            &BTreeMap::new(),
             &removed,
             &rel_cache,
             &repo_cache,
             now,
         );
-        assert_eq!(skip_tombstone.apps_to_check.len(), 1);
-        assert_eq!(skip_tombstone.apps_to_check[0].id, "tool");
+        assert_eq!(skip_tombstone.checks.len(), 1);
+        assert_eq!(skip_tombstone.checks[0].app_id, "tool");
+    }
+
+    #[test]
+    fn background_checks_ask_github_only_for_what_is_due() {
+        let now = 1_000_000;
+        let mut releases = ReleaseCache::default();
+        let mut repos = RepoCache::default();
+        for id in ["mine", "other"] {
+            releases
+                .entries
+                .insert(id.into(), fresh_release(id, now - 15 * 60));
+            repos
+                .entries
+                .insert(id.into(), fresh_repo(id, now - 15 * 60));
+        }
+        let installed = BTreeMap::from([(
+            "mine".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "id": "mine", "version": "1.0.0", "install_kind": "portable_exe",
+                "install_dir": "mine", "executable_path": "mine/mine.exe",
+                "installed_at_unix": 0
+            }))
+            .unwrap(),
+        )]);
+        let apps = [sample_app("mine"), sample_app("other")];
+        let plan = |force: bool, at: u64| -> Vec<(String, bool, bool)> {
+            plan_refresh_work(
+                force,
+                false,
+                true,
+                false,
+                false,
+                &apps,
+                &installed,
+                &[],
+                &releases,
+                &repos,
+                at,
+            )
+            .checks
+            .into_iter()
+            .map(|c| (c.app_id, c.release, c.repo))
+            .collect()
+        };
+        assert_eq!(plan(false, now), [("mine".to_string(), true, false)]);
+        assert_eq!(plan(false, now + 60 * 60).len(), 2);
+        assert!(plan(false, now + 60 * 60).iter().all(|c| !c.2));
+        assert!(plan(false, now + 6 * 60 * 60).iter().all(|c| c.1 && c.2));
+        assert!(plan(true, now).iter().all(|c| c.1 && c.2));
     }
 
     #[test]
@@ -695,18 +834,36 @@ mod tests {
         let mut in_flight = BTreeSet::new();
         let mut discovered = BTreeSet::new();
 
-        let first = plan_icon_fetches(&apps, tmp.path(), &mut in_flight, &mut discovered);
+        let first = plan_icon_fetches(
+            &apps,
+            &BTreeMap::new(),
+            tmp.path(),
+            &mut in_flight,
+            &mut discovered,
+        );
         assert_eq!(first.len(), 2);
         assert!(matches!(first[0].kind, IconFetchKind::DirectUrl(_)));
         assert!(matches!(first[1].kind, IconFetchKind::DiscoverRepo(_)));
 
         // Second call while both are in-flight schedules zero duplicate tasks.
-        let second = plan_icon_fetches(&apps, tmp.path(), &mut in_flight, &mut discovered);
+        let second = plan_icon_fetches(
+            &apps,
+            &BTreeMap::new(),
+            tmp.path(),
+            &mut in_flight,
+            &mut discovered,
+        );
         assert!(second.is_empty());
 
         // Completing both clears in-flight: direct URL may retry, discovery stays suppressed.
         in_flight.clear();
-        let retry = plan_icon_fetches(&apps, tmp.path(), &mut in_flight, &mut discovered);
+        let retry = plan_icon_fetches(
+            &apps,
+            &BTreeMap::new(),
+            tmp.path(),
+            &mut in_flight,
+            &mut discovered,
+        );
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].app_id, "direct-app");
     }

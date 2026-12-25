@@ -11,23 +11,85 @@ use shelf::{
     core::markdown::{MdBlock, MdText},
     platform,
 };
+use std::{cell::RefCell, rc::Rc};
+
+/// Where each block of the open document landed when it was last drawn. Blocks away from the
+/// screen are replaced by empty space of the same height, so long documents scroll smoothly.
+#[derive(Default)]
+pub struct BlockPlaces {
+    prefix: &'static str,
+    page_width: f32,
+    /// Top and height, measured from the top of the page rather than the window.
+    places: Vec<Option<(f32, f32)>>,
+}
+
+impl BlockPlaces {
+    /// Forgets everything when the layout it was measured in no longer applies.
+    fn prepare(&mut self, prefix: &'static str, page_width: f32, count: usize) {
+        if self.prefix != prefix || self.page_width != page_width || self.places.len() != count {
+            *self = Self {
+                prefix,
+                page_width,
+                places: vec![None; count],
+            };
+        }
+    }
+
+    /// The height to reserve for a block that is too far away to be worth drawing.
+    fn skip(&self, index: usize, scrolled: f32, window_height: f32) -> Option<f32> {
+        /// Covers one frame of anything above the text growing or shrinking.
+        const MARGIN: f32 = 600.0;
+        let (top, height) = self.places[index]?;
+        let y = top + scrolled;
+        (y + height < -MARGIN || y > window_height + MARGIN).then_some(height)
+    }
+}
+
+/// Where the page will really be drawn. A hard scroll can ask for a place past the end, and GPUI
+/// only corrects that later in the frame; taking it as it is would skip every block.
+fn settled_offset(asked: f32, furthest: f32) -> f32 {
+    asked.max(-furthest).min(0.0)
+}
+
+pub(super) struct PageView<'a> {
+    pub places: &'a Rc<RefCell<BlockPlaces>>,
+    pub scroll: &'a ScrollHandle,
+    pub width: f32,
+    pub window_height: f32,
+}
 
 /// `prefix` keeps element ids apart when two documents are drawn in the same window.
-pub(super) fn render_markdown(prefix: &'static str, blocks: &[MdBlock]) -> Div {
+pub(super) fn render_markdown(prefix: &'static str, blocks: &[MdBlock], view: &PageView) -> Div {
+    let mut places = view.places.borrow_mut();
+    places.prepare(prefix, view.width, blocks.len());
+    let scrolled = settled_offset(
+        view.scroll.offset().y.into(),
+        view.scroll.max_offset().height.into(),
+    );
+
     let mut col = div().w_full().min_w_0().flex().flex_col();
     let mut previous: Option<&MdBlock> = None;
     for (index, block) in blocks.iter().enumerate() {
-        let id = format!("{prefix}-{index}");
-        col = col.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .mt(px(gap_before(previous, block)))
-                .child(render_block(&id, block)),
-        );
+        let slot = div().w_full().min_w_0().mt(px(gap_before(previous, block)));
+        col = col.child(match places.skip(index, scrolled, view.window_height) {
+            Some(height) => slot.h(px(height)).flex_shrink_0(),
+            None => slot.child(render_block(&format!("{prefix}-{index}"), block)),
+        });
         previous = Some(block);
     }
-    col
+    drop(places);
+
+    let (places, scroll) = (view.places.clone(), view.scroll.clone());
+    col.on_children_prepainted(move |bounds, _, _| {
+        let scrolled = scroll.offset().y;
+        let mut places = places.borrow_mut();
+        for (place, block) in places.places.iter_mut().zip(bounds) {
+            *place = Some((
+                f32::from(block.origin.y - scrolled),
+                f32::from(block.size.height),
+            ));
+        }
+    })
 }
 
 fn gap_before(previous: Option<&MdBlock>, block: &MdBlock) -> f32 {
@@ -300,7 +362,37 @@ fn rich_text(id: &str, text: &MdText, color: ColorToken, weight: FontWeight) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{MdText, column_shares};
+    use super::{BlockPlaces, MdText, column_shares, settled_offset};
+
+    #[test]
+    fn scrolling_past_the_end_still_draws_the_last_blocks() {
+        let mut places = BlockPlaces::default();
+        places.prepare("readme", 900.0, 2);
+        places.places = vec![Some((300.0, 40.0)), Some((9900.0, 60.0))];
+        let scrolled = settled_offset(-900_000.0, 9749.0);
+        assert_eq!(scrolled, -9749.0);
+        assert_eq!(places.skip(1, scrolled, 500.0), None);
+        assert_eq!(places.skip(0, scrolled, 500.0), Some(40.0));
+        assert_eq!(settled_offset(120.0, 9749.0), 0.0);
+        assert_eq!(settled_offset(-1500.0, 9749.0), -1500.0);
+    }
+
+    #[test]
+    fn only_measured_blocks_far_from_the_window_are_skipped() {
+        let mut places = BlockPlaces::default();
+        places.prepare("readme", 900.0, 3);
+        places.places[0] = Some((300.0, 40.0));
+        places.places[1] = Some((5000.0, 60.0));
+        assert_eq!(places.skip(0, 0.0, 700.0), None);
+        assert_eq!(places.skip(1, 0.0, 700.0), Some(60.0));
+        assert_eq!(places.skip(1, -4500.0, 700.0), None);
+        assert_eq!(places.skip(0, -4500.0, 700.0), Some(40.0));
+        // Never drawn, so its height is unknown.
+        assert_eq!(places.skip(2, 0.0, 700.0), None);
+        // Text wraps differently at another width.
+        places.prepare("readme", 700.0, 3);
+        assert_eq!(places.skip(1, 0.0, 700.0), None);
+    }
 
     fn cell(text: &str) -> MdText {
         MdText {

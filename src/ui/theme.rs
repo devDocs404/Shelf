@@ -1,6 +1,6 @@
 use gpui::{
-    AssetSource, BoxShadow, Div, Hsla, InteractiveElement as _, Result, Rgba, SharedString,
-    Stateful, Styled, Svg, point, px, rgb, rgba, svg,
+    App, AssetSource, BoxShadow, Div, Hsla, InteractiveElement as _, LineFragment, Result, Rgba,
+    SharedString, Stateful, Styled, Svg, font, point, px, rgb, rgba, svg,
 };
 use gpui_component::Theme;
 use shelf::core::model::ThemeMode;
@@ -164,6 +164,33 @@ pub trait ClipLines: Styled + Sized {
 }
 
 impl<T: Styled> ClipLines for T {}
+
+/// Shortens body text to `lines` lines of `width`, ending in an ellipsis if anything was cut.
+///
+/// GPUI 0.2 shortens to the total length of the lines and forgets the space lost where a line
+/// breaks early, so its last line can run past the edge. Needed whenever `lines` is over one.
+pub fn fit_lines(text: &str, lines: usize, width: f32, size: f32, cx: &App) -> SharedString {
+    let mut wrapper = cx.text_system().line_wrapper(font(FONT_UI), px(size));
+    let last_line = match lines.checked_sub(2) {
+        None => Some(0),
+        Some(breaks) => wrapper
+            .wrap_line(&[LineFragment::text(text)], px(width))
+            .nth(breaks)
+            .map(|b| b.ix),
+    };
+    let Some(start) = last_line else {
+        return text.to_string().into();
+    };
+    // Letters drawn together can be a little wider than their separate widths added up.
+    let room = px(width - 2.0);
+    let whole: SharedString = text[start..].to_string().into();
+    let cut = wrapper.truncate_line(whole.clone(), room, "…", &mut Vec::new());
+    if cut == whole {
+        return text.to_string().into();
+    }
+    let kept = cut.trim_end_matches('…').trim_end();
+    format!("{}{kept}…", &text[..start]).into()
+}
 
 /// Returns whether the value changed, so the caller knows to repaint.
 pub fn set_keyboard_nav(on: bool) -> bool {

@@ -3,7 +3,7 @@
 use super::{
     app::{DetailsTab, ModalState, ShelfApp, Tab},
     card::{render_app_icon, render_personal_badge, render_synced_badge},
-    markdown::render_markdown,
+    markdown::{PageView, render_markdown},
     modals::{meta_kv, primary_btn, secondary_btn, update_btn},
     motion,
     theme::{
@@ -26,6 +26,7 @@ use shelf::{
     },
     platform,
 };
+use std::rc::Rc;
 
 const PAGE_MAX_WIDTH: f32 = 1120.0;
 const SIDE_COLUMN: f32 = 248.0;
@@ -72,6 +73,7 @@ impl ShelfApp {
         self.shots_scroll.set_offset(point(px(0.), px(0.)));
         self.page_anim_gen = self.page_anim_gen.wrapping_add(1);
         self.page_app = Some(app_id.clone());
+        self.page_blocks = Rc::default();
         self.ensure_release_notes_cached(&app_id);
         self.fetch_readme_for_app(app_id);
     }
@@ -110,7 +112,7 @@ impl ShelfApp {
         let tx = self.tx.clone();
         let app_id = app_id.to_string();
         std::thread::spawn(move || {
-            let agent = github::build_icon_probe_agent();
+            let agent = github::icon_probe_agent();
             let jobs: Vec<(usize, MdImage)> = images.into_iter().enumerate().collect();
             super::app::run_bounded_queue(&jobs, 3, |(index, image)| {
                 let _ = tx.send(super::app::WorkerEvent::ScreenshotLoaded {
@@ -142,9 +144,16 @@ impl ShelfApp {
         &self,
         app: &CatalogApp,
         content_width: f32,
+        window_height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let width = content_width.min(PAGE_MAX_WIDTH);
+        let view = PageView {
+            places: &self.page_blocks,
+            scroll: &self.page_scroll,
+            width,
+            window_height,
+        };
         let two_columns = width >= TWO_COLUMN_MIN;
         let release = self.release_cache.entries.get(&app.id);
         let repo_meta = self.repo_cache.entries.get(&app.id);
@@ -158,7 +167,7 @@ impl ShelfApp {
             .flex_col()
             .gap(px(20.))
             .child(self.render_page_tabs(cx))
-            .child(self.render_tab_body(app, release, installed, cx));
+            .child(self.render_tab_body(app, release, installed, &view, cx));
 
         let page = div()
             // Not `w_full` with `max_w`: inside this scroll area that shrinks to the text.
@@ -166,7 +175,7 @@ impl ShelfApp {
             .flex()
             .flex_col()
             .gap(px(24.))
-            .child(self.render_page_header(app, repo_meta, release, two_columns, cx))
+            .child(self.render_page_header(app, repo_meta, release, two_columns, width, cx))
             .children(
                 self.active_jobs
                     .get(&app.id)
@@ -188,7 +197,7 @@ impl ShelfApp {
                     .flex()
                     .flex_col()
                     .gap(px(24.))
-                    .child(render_fact_grid(facts))
+                    .when(!facts.is_empty(), |el| el.child(render_fact_grid(facts)))
                     .child(main)
             });
 
@@ -256,6 +265,7 @@ impl ShelfApp {
         repo_meta: Option<&RepoMetadata>,
         release: Option<&ReleaseInfo>,
         roomy: bool,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let status = compute_app_status(self.state.installed.get(&app.id), release);
@@ -290,6 +300,10 @@ impl ShelfApp {
             ),
         };
         let icon_size = if roomy { 96.0 } else { 72.0 };
+        let icon_gap = if roomy { 24.0 } else { 18.0 };
+        // Exact widths, not `flex_1` and `max_w`: GPUI measures those boxes at another width first,
+        // so wrapped text ran under the buttons or the header reserved room it did not need.
+        let text_width = width - icon_size - icon_gap;
 
         div()
             .w_full()
@@ -297,12 +311,12 @@ impl ShelfApp {
             .flex()
             .flex_row()
             .items_start()
-            .gap(px(if roomy { 24. } else { 18. }))
+            .gap(px(icon_gap))
             .child(render_app_icon(self, app, self.app_accent(app), icon_size))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .w(px(text_width))
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -358,15 +372,14 @@ impl ShelfApp {
                     )
                     .child(
                         div()
-                            .w_full()
-                            .max_w(px(680.))
+                            .w(px(text_width.min(680.0)))
                             .pt(px(6.))
                             .text_size(px(15.))
                             .line_height(px(23.))
                             .text_color(c(TEXT_BODY))
                             .child(summary),
                     )
-                    .child(self.render_page_actions(app, &status, cx)),
+                    .child(self.render_page_actions(app, &status, cx).w(px(text_width))),
             )
     }
 
@@ -569,6 +582,9 @@ impl ShelfApp {
         let step = width * 0.8;
         Some(
             div()
+                .when_some(self.page_images.as_ref(), |el, (_, images)| {
+                    el.image_cache(images.clone())
+                })
                 .w_full()
                 .flex()
                 .flex_col()
@@ -638,16 +654,22 @@ impl ShelfApp {
         app: &CatalogApp,
         release: Option<&ReleaseInfo>,
         installed: Option<&InstalledApp>,
+        view: &PageView,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.details_tab {
-            DetailsTab::Overview => self.render_overview(app, cx),
-            DetailsTab::ReleaseNotes => self.render_whats_new(app, release),
+            DetailsTab::Overview => self.render_overview(app, view, cx),
+            DetailsTab::ReleaseNotes => self.render_whats_new(app, release, view),
             DetailsTab::Packages => render_files_tab(app, release, installed),
         }
     }
 
-    fn render_overview(&self, app: &CatalogApp, cx: &mut Context<Self>) -> AnyElement {
+    fn render_overview(
+        &self,
+        app: &CatalogApp,
+        view: &PageView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.readme_cache.contains_key(&app.id) {
             let blocks = self
                 .readme_blocks_cache
@@ -664,7 +686,7 @@ impl ShelfApp {
                 .flex()
                 .flex_col()
                 .gap(px(24.))
-                .child(render_markdown("readme", shown))
+                .child(render_markdown("readme", shown, view))
                 .when(blocks.len() >= MAX_BLOCKS, |el| {
                     el.child(div().flex().flex_row().child(secondary_btn(
                         "page-read-more",
@@ -713,7 +735,12 @@ impl ShelfApp {
         empty_tab_note("This app has no README on GitHub.")
     }
 
-    fn render_whats_new(&self, app: &CatalogApp, release: Option<&ReleaseInfo>) -> AnyElement {
+    fn render_whats_new(
+        &self,
+        app: &CatalogApp,
+        release: Option<&ReleaseInfo>,
+        view: &PageView,
+    ) -> AnyElement {
         let Some(release) = release else {
             return empty_tab_note("Release details have not been loaded yet.");
         };
@@ -751,7 +778,7 @@ impl ShelfApp {
             .child(if blocks.is_empty() {
                 empty_tab_note("The publisher wrote no notes for this version.")
             } else {
-                render_markdown("notes", blocks).into_any_element()
+                render_markdown("notes", blocks, view).into_any_element()
             })
             .into_any_element()
     }

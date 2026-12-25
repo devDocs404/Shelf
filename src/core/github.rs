@@ -6,7 +6,9 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -110,34 +112,89 @@ struct GhOwner {
     login: String,
 }
 
-pub fn build_api_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(25)))
-        .build();
-    config.into()
+// Each agent is shared for the life of the program, so requests to the same host reuse one
+// connection instead of repeating the TLS handshake.
+
+pub fn api_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+                .max_idle_connections_per_host(4)
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_global(Some(Duration::from_secs(25)))
+                .build()
+                .into()
+        })
+        .clone()
 }
 
-pub fn build_download_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_body(Some(Duration::from_secs(600)))
-        .build();
-    config.into()
+pub fn download_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+                // Checksums and sizes describe the file as published.
+                .accept_encoding("identity")
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_recv_body(Some(Duration::from_secs(600)))
+                .build()
+                .into()
+        })
+        .clone()
 }
 
-pub fn build_icon_probe_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build();
-    config.into()
+pub fn icon_probe_agent() -> ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+                .max_idle_connections_per_host(4)
+                .timeout_connect(Some(Duration::from_secs(5)))
+                .timeout_global(Some(Duration::from_secs(12)))
+                .build()
+                .into()
+        })
+        .clone()
+}
+
+/// Largest text reply Shelf accepts.
+pub(crate) const MAX_TEXT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Reads a reply of at most `max_bytes`, counted after unpacking: ureq's own limit counts the
+/// compressed bytes, and a small reply can unpack into gigabytes.
+pub(crate) fn read_body(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    read_at_most(resp.body_mut().as_reader(), max_bytes)
+}
+
+pub(crate) fn read_text(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let bytes = read_body(resp, max_bytes)?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+}
+
+fn read_at_most(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("the reply is larger than {max_bytes} bytes"));
+    }
+    Ok(bytes)
 }
 
 /// Parses and validates an HTTPS URL without control characters, whitespace, or userinfo.
@@ -209,7 +266,7 @@ pub fn fetch_latest_release(
     cached: Option<&ReleaseInfo>,
     token: Option<&str>,
 ) -> Result<ReleaseFetchOutcome, String> {
-    let agent = build_api_agent();
+    let agent = api_agent();
     fetch_latest_release_with_agent(&agent, source, cached, token)
 }
 
@@ -298,8 +355,7 @@ fn call_github_request(
     let body = if status == 304 {
         String::new()
     } else {
-        resp.body_mut()
-            .read_to_string()
+        read_text(&mut resp, MAX_TEXT_BYTES)
             .map_err(|e| format!("Failed to read GitHub response: {e}"))?
     };
 
@@ -344,7 +400,7 @@ pub fn preflight_community_request(
         return Err("Select at least one target platform".into());
     }
     let slug = normalize_repo_slug(repo)?;
-    let agent = build_api_agent();
+    let agent = api_agent();
     let tok = (!token.trim().is_empty()).then_some(token.trim());
     let url = format!("https://api.github.com/repos/{slug}");
     let (status, _, body) = call_github_json(&agent, &url, None, tok)?;
@@ -579,7 +635,7 @@ fn post_shelf_issue(payload: &serde_json::Value, token: &str) -> Result<CreatedI
     let bytes = serde_json::to_vec(payload)
         .map_err(|e| format!("Failed to encode request payload: {e}"))?;
 
-    let agent = build_api_agent();
+    let agent = api_agent();
     let mut resp = agent
         .post("https://api.github.com/repos/devDocs404/Shelf/issues")
         .header("User-Agent", USER_AGENT)
@@ -591,9 +647,7 @@ fn post_shelf_issue(payload: &serde_json::Value, token: &str) -> Result<CreatedI
         .map_err(|e| format!("GitHub request failed: {e}"))?;
 
     let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .read_to_string()
+    let body = read_text(&mut resp, MAX_TEXT_BYTES)
         .map_err(|e| format!("Failed to read GitHub response: {e}"))?;
 
     if status == 201 {
@@ -632,7 +686,7 @@ pub fn fetch_repo_metadata(
     cached: Option<&RepoMetadata>,
     token: Option<&str>,
 ) -> Result<RepoFetchOutcome, String> {
-    let agent = build_api_agent();
+    let agent = api_agent();
     fetch_repo_metadata_with_agent(&agent, repo, cached, token)
 }
 
@@ -706,7 +760,7 @@ pub fn fetch_repo_readme(
     ];
 
     let slug = normalize_repo_slug(repo)?;
-    let agent = build_api_agent();
+    let agent = api_agent();
     let etag = cached
         .filter(|c| c.repo.eq_ignore_ascii_case(&slug))
         .and_then(|c| c.etag.as_deref());
@@ -736,9 +790,7 @@ pub fn fetch_repo_readme(
                         .get("etag")
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string);
-                    let body = resp
-                        .body_mut()
-                        .read_to_string()
+                    let body = read_text(&mut resp, MAX_TEXT_BYTES)
                         .map_err(|e| format!("Failed reading README from GitHub: {e}"))?;
                     return Ok(ReadmeFetchOutcome::Updated(Some(ReadmeCacheEntry {
                         repo: slug,
@@ -875,7 +927,7 @@ pub fn fetch_repo_manifest(
     repo: &str,
     token: Option<&str>,
 ) -> Result<Option<ShelfManifest>, String> {
-    let agent = build_api_agent();
+    let agent = api_agent();
     fetch_repo_manifest_with_agent(&agent, repo, token)
 }
 
@@ -892,9 +944,7 @@ pub fn fetch_repo_manifest_with_agent(
         Ok(mut resp) => {
             let status = resp.status().as_u16();
             if status == 200 {
-                let body = resp
-                    .body_mut()
-                    .read_to_string()
+                let body = read_text(&mut resp, MAX_TEXT_BYTES)
                     .map_err(|e| format!("Failed reading shelf.json for {slug}: {e}"))?;
                 let manifest: ShelfManifest = serde_json::from_str(&body)
                     .map_err(|e| format!("Invalid shelf.json in {slug}: {e}"))?;
@@ -949,7 +999,7 @@ pub fn probe_repo(
     token: Option<&str>,
 ) -> Result<(CatalogApp, Option<ReleaseInfo>, RepoMetadata), String> {
     let slug = normalize_repo_slug(input)?;
-    let agent = build_api_agent();
+    let agent = api_agent();
     let url = format!("https://api.github.com/repos/{slug}");
     let (status, etag, body) = call_github_json(&agent, &url, None, token)?;
     if status != 200 {
@@ -1592,7 +1642,7 @@ pub fn candidate_repo_icon_urls(repo_slug: &str) -> Vec<String> {
 
 /// Probes common repository icon locations on raw CDN (0 GitHub API quota).
 pub fn discover_repo_icon_url(repo_slug: &str) -> Option<String> {
-    let agent = build_icon_probe_agent();
+    let agent = icon_probe_agent();
     discover_repo_icon_url_with_agent(&agent, repo_slug)
 }
 
@@ -1609,7 +1659,7 @@ pub fn discover_repo_icon_url_with_agent(agent: &ureq::Agent, repo_slug: &str) -
 
 /// Downloads an app icon (`png`, `ico`, `webp`, `jpg`), normalizes it to <= 96x96 PNG, and caches it.
 pub fn fetch_and_cache_icon(icon_url: &str, dest_png: &Path) -> Result<PathBuf, String> {
-    let agent = build_api_agent();
+    let agent = api_agent();
     fetch_and_cache_icon_with_agent(&agent, icon_url, dest_png)
 }
 
@@ -1686,18 +1736,23 @@ fn download_image(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<Vec<
     if resp.status().as_u16() != 200 {
         return Err(format!("Image download HTTP {}", resp.status().as_u16()));
     }
-    resp.body_mut()
-        .with_config()
-        .limit(max_bytes)
-        .read_to_vec()
-        .map_err(|e| format!("Failed reading image bytes: {e}"))
+    read_body(&mut resp, max_bytes).map_err(|e| format!("Failed reading image bytes: {e}"))
 }
 
 fn save_image(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating image cache dir: {e}"))?;
     }
+    // Not as a plain cache file: a picture cut short by a power cut would look finished.
     super::storage::write_bytes_atomic(dest, bytes)
+}
+
+/// Whether a picture Shelf saved is not a whole PNG. False when it cannot be read at all, since
+/// another program may only be holding it for a moment.
+pub fn is_damaged_png(path: &Path) -> bool {
+    fs::read(path).is_ok_and(|bytes| {
+        !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.ends_with(b"IEND\xaeB`\x82"))
+    })
 }
 
 const MAX_SHOT_DOWNLOAD_BYTES: u64 = 12 * 1024 * 1024;
@@ -1766,6 +1821,20 @@ mod tests {
             content_type: None,
             download_count: 10,
         }
+    }
+
+    #[test]
+    fn small_replies_that_unpack_into_huge_ones_are_refused() {
+        let mut packer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut packer, &vec![0; 4 * 1024 * 1024]).unwrap();
+        let packed = packer.finish().unwrap();
+        assert!(packed.len() < 8 * 1024);
+        let unpacked = || flate2::read::GzDecoder::new(packed.as_slice());
+        assert!(read_at_most(unpacked(), 1024 * 1024).is_err());
+        assert_eq!(
+            read_at_most(unpacked(), 4 * 1024 * 1024).unwrap().len(),
+            4 * 1024 * 1024
+        );
     }
 
     #[test]
@@ -2070,6 +2139,22 @@ mod tests {
         assert!(decoded.width() <= 96 && decoded.height() <= 96);
 
         assert!(decode_and_resize_icon_with_limits(&raw, 64, MAX_ICON_DECODE_BYTES).is_err());
+    }
+
+    #[test]
+    fn pictures_cut_short_are_noticed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("icon.png");
+        let whole = encode_png(&image::DynamicImage::new_rgb8(96, 96)).unwrap();
+        save_image(&path, &whole).unwrap();
+        assert!(!is_damaged_png(&path));
+        let mut tail_missing = whole.clone();
+        tail_missing[whole.len() / 2..].fill(0);
+        for bad in [vec![], vec![0; whole.len()], tail_missing] {
+            fs::write(&path, bad).unwrap();
+            assert!(is_damaged_png(&path));
+        }
+        assert!(!is_damaged_png(&tmp.path().join("missing.png")));
     }
 
     #[test]

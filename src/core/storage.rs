@@ -113,6 +113,18 @@ fn default_data_root() -> PathBuf {
 
 /// Write bytes atomically by writing a sibling temp file, syncing, and renaming.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_bytes_replacing(path, bytes, true)
+}
+
+/// For files Shelf can fetch again: still replaced in one step, but without waiting for the
+/// disk. After a power cut the worst case is an unreadable cache, which loads as empty.
+fn write_cache_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| format!("Failed to serialize {}: {e}", path.display()))?;
+    write_bytes_replacing(path, &bytes, false)
+}
+
+fn write_bytes_replacing(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
@@ -131,7 +143,9 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("Failed to create temp file {}: {e}", temp_path.display()))?;
         file.write_all(bytes)
             .map_err(|e| format!("Failed to write temp file {}: {e}", temp_path.display()))?;
-        let _ = file.sync_all();
+        if sync {
+            let _ = file.sync_all();
+        }
         Ok::<(), String>(())
     })();
     if let Err(err) = write_res {
@@ -367,7 +381,7 @@ pub fn load_release_cache(paths: &StoragePaths) -> ReleaseCache {
 }
 
 pub fn save_release_cache(paths: &StoragePaths, cache: &ReleaseCache) -> Result<(), String> {
-    write_json_atomic(&paths.cached_releases_file, cache)
+    write_cache_json(&paths.cached_releases_file, cache)
 }
 
 pub fn load_repo_cache(paths: &StoragePaths) -> RepoCache {
@@ -375,7 +389,7 @@ pub fn load_repo_cache(paths: &StoragePaths) -> RepoCache {
 }
 
 pub fn save_repo_cache(paths: &StoragePaths, cache: &RepoCache) -> Result<(), String> {
-    write_json_atomic(&paths.cached_repos_file, cache)
+    write_cache_json(&paths.cached_repos_file, cache)
 }
 
 fn readme_cache_path(paths: &StoragePaths, app_id: &str) -> PathBuf {
@@ -403,7 +417,7 @@ pub fn save_readme_cache(
     app_id: &str,
     entry: &ReadmeCacheEntry,
 ) -> Result<(), String> {
-    write_json_atomic(&readme_cache_path(paths, app_id), entry)
+    write_cache_json(&readme_cache_path(paths, app_id), entry)
 }
 
 /// Clears cached metadata, READMEs, remote catalog cache, and icons without touching apps or settings.
@@ -459,7 +473,7 @@ pub fn load_cached_remote_catalog(paths: &StoragePaths) -> Option<Catalog> {
 }
 
 pub fn save_cached_remote_catalog(paths: &StoragePaths, catalog: &Catalog) -> Result<(), String> {
-    write_json_atomic(&paths.cached_catalog_file, catalog)
+    write_cache_json(&paths.cached_catalog_file, catalog)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default, PartialEq, Eq)]
@@ -496,8 +510,8 @@ pub fn save_cached_personal_shelf(
     apps: &[CatalogApp],
     meta: &PersonalShelfCacheMeta,
 ) -> Result<(), String> {
-    write_json_atomic(&paths.cached_personal_shelf_file, &apps)?;
-    write_json_atomic(&paths.cached_personal_shelf_meta_file, meta)
+    write_cache_json(&paths.cached_personal_shelf_file, &apps)?;
+    write_cache_json(&paths.cached_personal_shelf_meta_file, meta)
 }
 
 pub fn clear_cached_personal_shelf(paths: &StoragePaths) {
@@ -507,9 +521,10 @@ pub fn clear_cached_personal_shelf(paths: &StoragePaths) {
 
 /// Returns true if `path` is a symlink or (on Windows) a reparse point such as a junction.
 pub(crate) fn is_symlink_or_reparse(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
+    fs::symlink_metadata(path).is_ok_and(|meta| is_link(&meta))
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -573,38 +588,36 @@ pub fn cleanup_orphaned_staging(paths: &StoragePaths) {
 
 /// Recursively calculates directory size in bytes (best-effort, skipping symlinks/junctions).
 pub fn dir_size_bytes(path: &Path) -> u64 {
-    dir_size_bytes_bounded(path, 0)
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_link(&meta) => 0,
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(meta) if meta.is_dir() => dir_entries_size(path, 0),
+        _ => 0,
+    }
 }
 
-fn dir_size_bytes_bounded(path: &Path, depth: usize) -> u64 {
-    if depth > MAX_WALK_DEPTH || is_symlink_or_reparse(path) {
+fn dir_entries_size(dir: &Path, depth: usize) -> u64 {
+    if depth > MAX_WALK_DEPTH {
         return 0;
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(path) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        let p = entry.path();
-        if is_symlink_or_reparse(&p) {
+        // On Windows this comes with the listing itself, so files cost no further disk access.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if is_link(&meta) {
             continue;
         }
-        if let Ok(entry_meta) = fs::symlink_metadata(&p) {
-            if entry_meta.is_dir() {
-                total = total.saturating_add(dir_size_bytes_bounded(&p, depth + 1));
-            } else if entry_meta.is_file() {
-                total = total.saturating_add(entry_meta.len());
-            }
-        }
+        let size = if meta.is_dir() {
+            dir_entries_size(&entry.path(), depth + 1)
+        } else {
+            meta.len()
+        };
+        total = total.saturating_add(size);
     }
     total
 }

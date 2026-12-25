@@ -1,3 +1,4 @@
+mod app_files;
 pub mod catalog;
 pub mod github;
 pub mod installer;

@@ -34,12 +34,21 @@ impl ShelfApp {
         cx: &mut Context<Self>,
     ) {
         set_keyboard_nav(true);
+        let in_list = self.page_app.is_none() && matches!(self.modal, ModalState::None);
+        if in_list && self.focus_waits_for_rows(window, cx) {
+            self.reveal_focused_row(window, cx);
+            cx.notify();
+            return;
+        }
         step(window);
         // The search box is always in the Tab order, so step over it behind a dialog.
         if !matches!(self.modal, ModalState::None)
             && self.search_input.focus_handle(cx).is_focused(window)
         {
             step(window);
+        }
+        if self.page_app.is_none() {
+            self.reveal_focused_row(window, cx);
         }
         cx.notify();
     }

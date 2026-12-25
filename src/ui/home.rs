@@ -10,8 +10,8 @@ use super::{
         ART_CREAM, ART_INK, BG_CANVAS, BG_PAGE, BG_SELECTED, BG_SURFACE_SOFT, ClipLines as _,
         FONT_MONO, KeyboardFocus as _, LOGO_EDGE, LOGO_RED, LOGO_TILE, ON_UPDATE, PRIMARY,
         RADIUS_FULL, RADIUS_MD, RADIUS_SM, TEXT_INK, TEXT_MUTED, UPDATE, UPDATE_FILL,
-        UPDATE_FILL_HOVER, c, c_alpha, elevation_shadow, hairline_default, hairline_soft,
-        prefers_dark_text, svg_icon, with_alpha,
+        UPDATE_FILL_HOVER, c, c_alpha, elevation_shadow, fit_lines, hairline_default,
+        hairline_soft, prefers_dark_text, svg_icon, with_alpha,
     },
 };
 use gpui::{prelude::*, *};
@@ -50,6 +50,59 @@ pub(super) fn grid_columns(content_width: f32) -> usize {
         w if w < 1900.0 => 4,
         w => (w / 380.0) as usize,
     }
+}
+
+pub(super) const GRID_ROW: f32 = 180.0;
+pub(super) const GRID_GAP: f32 = 16.0;
+pub(super) const LIST_ROW: f32 = 68.0;
+pub(super) const LIST_GAP: f32 = 8.0;
+/// Rows this close to the screen are built too, so fast scrolling never shows a hole.
+const OVERSCAN: f32 = 400.0;
+
+/// The rows worth building when the list starts `top` pixels below the top of its scroll area
+/// (negative once scrolled). `top` comes from the frame before, so it may be out of date after
+/// the list got shorter; the end of the list then stands in.
+pub(super) fn rows_to_draw(
+    rows: usize,
+    stride: f32,
+    top: f32,
+    area: f32,
+) -> std::ops::Range<usize> {
+    let top = top.max((area - rows as f32 * stride - OVERSCAN).min(0.0));
+    let first = ((-top - OVERSCAN) / stride).floor().max(0.0) as usize;
+    let last = ((area - top + OVERSCAN) / stride).ceil().max(0.0) as usize;
+    first.min(rows)..last.min(rows)
+}
+
+/// The row with the keyboard focus and the ones around it.
+pub(super) const FOCUS_ROWS: usize = 3;
+
+/// The row with the keyboard focus stays built, however far it is scrolled away, or the focus
+/// would be lost with it. So do its neighbours, so that Tab has somewhere to go.
+pub(super) fn rows_with_focus(
+    near: std::ops::Range<usize>,
+    focused: Option<usize>,
+    rows: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let Some(row) = focused.filter(|row| *row < rows) else {
+        return vec![near];
+    };
+    let around = row.saturating_sub(1)..(row + 2).min(rows);
+    if around.end < near.start {
+        vec![around, near]
+    } else if near.end < around.start {
+        vec![near, around]
+    } else {
+        let joined = near.start.min(around.start)..near.end.max(around.end);
+        vec![joined]
+    }
+}
+
+/// The scroll offset that puts a row fully on screen, moving no further than needed.
+pub(super) fn scroll_to_show(offset: f32, row_top: f32, row_height: f32, area: f32) -> f32 {
+    let top_visible = GRID_GAP - row_top;
+    let bottom_visible = area - row_top - row_height;
+    offset.min(bottom_visible).max(top_visible).min(0.0)
 }
 
 /// What the empty main area should say, and the one button that gets the user out of it.
@@ -237,8 +290,7 @@ impl ShelfApp {
                     .text_color(c(TEXT_MUTED))
                     .child("Categories"),
             );
-            for cat in &self.categories {
-                let count = self.apps.iter().filter(|a| &a.category == cat).count();
+            for (cat, count) in self.categories.iter().zip(&self.category_counts) {
                 let active =
                     self.tab == Tab::Apps && self.category_filter.as_deref() == Some(cat.as_str());
                 let target = cat.clone();
@@ -744,6 +796,13 @@ impl ShelfApp {
         } else {
             Vec::new()
         };
+        let art_width = match neighbours.len() {
+            _ if content_width < 520.0 => 0.0,
+            0 => 150.0,
+            n => 148.0 + n as f32 * 82.0,
+        };
+        let text_width = (content_width - 56.0 - 24.0 - art_width).min(420.0);
+        let tagline = fit_lines(&app.tagline, 2, text_width, 14.0, cx);
 
         div()
             .id("featured")
@@ -796,12 +855,12 @@ impl ShelfApp {
                             .child(
                                 div()
                                     .mt(px(4.))
-                                    .max_w(px(420.))
+                                    .w(px(text_width))
                                     .text_size(px(14.))
                                     .line_height(px(20.))
                                     .text_color(fg)
                                     .clip_lines(2)
-                                    .child(app.tagline.clone()),
+                                    .child(tagline),
                             )
                             .child(
                                 div()
@@ -859,11 +918,7 @@ impl ShelfApp {
                                 )
                                 .child(
                                     div()
-                                        .w(px(if neighbours.is_empty() {
-                                            150.0
-                                        } else {
-                                            148.0 + neighbours.len() as f32 * 82.0
-                                        }))
+                                        .w(px(art_width))
                                         .h(px(16.))
                                         .rounded(px(5.))
                                         .bg(rgb(ART_CREAM))
@@ -904,15 +959,15 @@ impl ShelfApp {
 
     /// Shown on Discover so waiting updates are not hidden behind a badge.
     pub(super) fn render_update_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.tab != Tab::Apps || self.update_count() == 0 {
+            return None;
+        }
         let names: Vec<&str> = self
             .apps
             .iter()
             .filter(|a| self.is_app_update_available(&a.id))
             .map(|a| a.name.as_str())
             .collect();
-        if names.is_empty() || self.tab != Tab::Apps {
-            return None;
-        }
         let title = if names.len() == 1 {
             "1 update ready".to_string()
         } else {
@@ -1349,7 +1404,7 @@ fn render_blueprint_grid() -> impl IntoElement {
 mod tests {
     use super::{
         EmptyAction, EmptyContext, Tab, empty_state, grid_columns, idle_status, newest_release,
-        sidebar_width, uses_rail,
+        rows_to_draw, rows_with_focus, scroll_to_show, sidebar_width, uses_rail,
     };
 
     fn ctx(tab: Tab, query: &'static str) -> EmptyContext<'static> {
@@ -1406,6 +1461,54 @@ mod tests {
             let card = (w as f32 - 16.0 * (cols as f32 - 1.0)) / cols as f32;
             assert!((250.0..=540.0).contains(&card), "{card}px card at {w}");
         }
+    }
+
+    #[test]
+    fn every_row_on_screen_is_drawn_and_little_else() {
+        let (rows, stride, area) = (500, 196.0, 700.0);
+        for scrolled in (0..98_000).step_by(37) {
+            let top = 300.0 - scrolled as f32;
+            let drawn = rows_to_draw(rows, stride, top, area);
+            assert!(drawn.len() <= 10, "{} rows drawn", drawn.len());
+            for row in 0..rows {
+                let y = top + row as f32 * stride;
+                if y < area && y + stride > 0.0 {
+                    assert!(drawn.contains(&row), "row {row} missing at {scrolled}");
+                }
+            }
+        }
+        // A search can shorten the list while it is scrolled far down.
+        assert_eq!(rows_to_draw(3, stride, -50_000.0, area), 0..3);
+        assert_eq!(rows_to_draw(0, stride, 0.0, area), 0..0);
+        assert!(rows_to_draw(20, stride, -50_000.0, area).contains(&19));
+    }
+
+    #[test]
+    fn the_focused_row_and_its_neighbours_are_always_drawn() {
+        for start in 0..20 {
+            for end in start..=20 {
+                for nowhere in [None, Some(20)] {
+                    assert_eq!(rows_with_focus(start..end, nowhere, 20), vec![start..end]);
+                }
+                for focused in 0..20_usize {
+                    let runs = rows_with_focus(start..end, Some(focused), 20);
+                    let rows: Vec<usize> = runs.into_iter().flatten().collect();
+                    assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "{rows:?}");
+                    assert!(rows.len() <= end - start + super::FOCUS_ROWS);
+                    assert!((start..end).all(|row| rows.contains(&row)));
+                    let around = focused.saturating_sub(1)..(focused + 2).min(20);
+                    assert!(around.into_iter().all(|row| rows.contains(&row)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focused_row_scrolls_into_view_only_when_needed() {
+        assert_eq!(scroll_to_show(0.0, 200.0, 100.0, 700.0), 0.0);
+        assert_eq!(scroll_to_show(0.0, 900.0, 100.0, 700.0), -300.0);
+        assert_eq!(scroll_to_show(-900.0, 200.0, 100.0, 700.0), -184.0);
+        assert_eq!(scroll_to_show(-900.0, 0.0, 100.0, 700.0), 0.0);
     }
 
     #[test]
