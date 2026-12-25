@@ -378,12 +378,24 @@ pub(super) fn render_details_drawer(
                                         .gap(px(4.))
                                         .child(
                                             div()
-                                                .text_size(px(22.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .line_height(px(26.))
-                                                .text_color(c(TEXT_INK))
-                                                .truncate()
-                                                .child(app.name.clone()),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(22.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .line_height(px(26.))
+                                                        .text_color(c(TEXT_INK))
+                                                        .truncate()
+                                                        .child(app.name.clone()),
+                                                )
+                                                .when(app.user_added, |el| {
+                                                    el.child(
+                                                        crate::ui::card::render_personal_badge(),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()

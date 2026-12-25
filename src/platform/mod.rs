@@ -1,3 +1,6 @@
+pub mod notifications;
+pub use notifications::send_desktop_notification;
+
 #[cfg(windows)]
 pub mod windows;
 

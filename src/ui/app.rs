@@ -23,9 +23,9 @@ use shelf::{
         model::{
             AppSource, AppStatus, Catalog, CatalogApp, InstallKind, InstalledApp, ReadmeCacheEntry,
             ReleaseCache, ReleaseInfo, RemovalSeverity, RemovedApp, RepoCache, RepoMetadata,
-            ShelfConfig, ShelfState, TaskPhase, TaskProgress, ThemeMode, compute_app_status,
-            format_bytes, is_update_available, is_valid_app_id, normalize_repo_slug,
-            sanitize_path_label, unix_now,
+            SavedSourceFilter, SavedViewMode, ShelfConfig, ShelfState, TaskPhase, TaskProgress,
+            ThemeMode, compute_app_status, format_bytes, is_update_available, is_valid_app_id,
+            normalize_repo_slug, sanitize_path_label, unix_now,
         },
         self_update,
         storage::{self, StoragePaths},
@@ -216,6 +216,7 @@ pub struct SettingsDraft {
     pub self_repo_input: Entity<InputState>,
     pub enable_community_apps: bool,
     pub check_on_startup: bool,
+    pub notify_on_updates: bool,
     pub create_shortcuts: bool,
     pub token_configured: bool,
     pub clear_token_requested: bool,
@@ -348,6 +349,8 @@ pub struct ShelfApp {
     pub syncing_catalog: bool,
     pub shelf_update: Option<ReleaseInfo>,
     pub shelf_updating: Option<TaskProgress>,
+    pub notified_shelf_version: Option<String>,
+    pub notified_app_updates: BTreeMap<String, String>,
     pub toast: Option<Toast>,
     pub next_toast_id: u64,
 
@@ -384,7 +387,19 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1140.), px(700.)), cx);
+        let startup_paths = StoragePaths::resolve(data_dir_override.as_deref(), None);
+        let startup_cfg = storage::load_config_safely(&startup_paths).value;
+        let saved_placement = startup_cfg.window_placement.clamped();
+        let rect = Bounds::centered(
+            None,
+            size(px(saved_placement.width as f32), px(saved_placement.height as f32)),
+            cx,
+        );
+        let initial_window_bounds = if saved_placement.maximized {
+            WindowBounds::Maximized(rect)
+        } else {
+            WindowBounds::Windowed(rect)
+        };
         let result = cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
@@ -392,7 +407,7 @@ pub fn run(data_dir_override: Option<PathBuf>) -> Result<()> {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(initial_window_bounds),
                 window_min_size: Some(size(px(760.), px(520.))),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("shelf".into()),
@@ -459,6 +474,16 @@ impl ShelfApp {
 
         let (tx, rx): (Sender<WorkerEvent>, Receiver<WorkerEvent>) = flume::unbounded();
 
+        let initial_source_filter = match config.source_filter {
+            SavedSourceFilter::All => SourceFilter::All,
+            SavedSourceFilter::Community => SourceFilter::Community,
+            SavedSourceFilter::MyApps => SourceFilter::MyApps,
+        };
+        let initial_view_mode = match config.view_mode {
+            SavedViewMode::Grid => ViewMode::Grid,
+            SavedViewMode::List => ViewMode::List,
+        };
+
         let mut app = Self {
             data_dir_override,
             paths,
@@ -483,10 +508,10 @@ impl ShelfApp {
             icon_fetches_in_flight: BTreeSet::new(),
             managed_disk_bytes: 0,
             tab: Tab::Apps,
-            source_filter: SourceFilter::All,
+            source_filter: initial_source_filter,
             category_filter: None,
             sort_by: SortBy::Name,
-            view_mode: ViewMode::Grid,
+            view_mode: initial_view_mode,
             details_tab: DetailsTab::Overview,
             search_input,
             focus_handle: cx.focus_handle(),
@@ -503,6 +528,8 @@ impl ShelfApp {
             syncing_catalog: false,
             shelf_update: None,
             shelf_updating: None,
+            notified_shelf_version: None,
+            notified_app_updates: BTreeMap::new(),
             toast: None,
             next_toast_id: 0,
             tx,
@@ -563,6 +590,41 @@ impl ShelfApp {
             app.start_check_all_updates_impl(false, true);
             app.start_check_shelf_update();
         }
+
+        // Persist maximize/restore changes immediately; save full bounds cleanly on close.
+        cx.observe_window_bounds(window, |app, window, _| {
+            let prev_max = app.config.window_placement.maximized;
+            if app.capture_window_placement(window) && app.config.window_placement.maximized != prev_max
+            {
+                let _ = app.persist_config();
+            }
+        })
+        .detach();
+        let view_weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = view_weak.update(cx, |app, _| {
+                app.capture_window_placement(window);
+                let _ = app.persist_config();
+            });
+            true
+        });
+
+        // Periodic background update check (every 15 minutes) for Shelf and installed apps.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15 * 60))
+                    .await;
+                let alive = this.update(cx, |app, _| {
+                    app.start_check_all_updates_impl(true, true);
+                    app.start_check_shelf_update();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Pure event-driven async listener: 0 idle CPU wakeups, instant UI updates.
         cx.spawn_in(window, async move |this, cx| {
@@ -627,10 +689,12 @@ impl ShelfApp {
                 self.checking_updates = false;
                 let _ = storage::save_release_cache(&self.paths, &self.release_cache);
                 let _ = storage::save_repo_cache(&self.paths, &self.repo_cache);
+                self.notify_new_app_updates();
             }
             WorkerEvent::SingleCheckFinished => {
                 let _ = storage::save_release_cache(&self.paths, &self.release_cache);
                 let _ = storage::save_repo_cache(&self.paths, &self.repo_cache);
+                self.notify_new_app_updates();
             }
             WorkerEvent::RemoteCatalogSynced {
                 res,
@@ -885,7 +949,24 @@ impl ShelfApp {
                 }
             }
             WorkerEvent::ShelfUpdateChecked(res) => match res {
-                Ok(opt) => self.shelf_update = opt,
+                Ok(Some(rel)) => {
+                    let version = rel.version.clone();
+                    self.shelf_update = Some(rel);
+                    if self.notified_shelf_version.as_deref() != Some(version.as_str()) {
+                        self.notified_shelf_version = Some(version.clone());
+                        self.set_toast(
+                            format!("Shelf {version} is available — click Update in the status bar"),
+                            false,
+                        );
+                        if self.config.notify_on_updates {
+                            platform::send_desktop_notification(
+                                "Shelf update available",
+                                &format!("Shelf {version} is ready to install."),
+                            );
+                        }
+                    }
+                }
+                Ok(None) => self.shelf_update = None,
                 Err(err) => self.set_toast(err, true),
             },
             WorkerEvent::ShelfSelfUpdateProgress(p) => {
@@ -927,6 +1008,76 @@ impl ShelfApp {
 
     pub fn persist_config(&self) -> Result<(), String> {
         storage::save_config_guarded(&self.paths, &self.config, self.config_load_failed)
+    }
+
+    pub fn capture_window_placement(&mut self, window: &Window) -> bool {
+        let is_max = window.is_maximized();
+        let prev = self.config.window_placement;
+        let next = if is_max {
+            shelf::core::model::WindowPlacement {
+                maximized: true,
+                ..prev
+            }
+        } else {
+            let sz = window.window_bounds().get_bounds().size;
+            let w: f32 = sz.width.into();
+            let h: f32 = sz.height.into();
+            shelf::core::model::WindowPlacement {
+                width: w.round().max(1.0) as u32,
+                height: h.round().max(1.0) as u32,
+                maximized: false,
+            }
+            .clamped()
+        };
+        if next != prev {
+            self.config.window_placement = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn notify_new_app_updates(&mut self) {
+        let mut newly_found: Vec<(String, String)> = Vec::new();
+        for app in &self.apps {
+            let Some(inst) = self.state.installed.get(&app.id) else {
+                continue;
+            };
+            let Some(rel) = self.release_cache.entries.get(&app.id) else {
+                continue;
+            };
+            if is_update_available(&inst.version, &rel.version)
+                && self.notified_app_updates.get(&app.id).map(String::as_str)
+                    != Some(rel.version.as_str())
+            {
+                self.notified_app_updates
+                    .insert(app.id.clone(), rel.version.clone());
+                newly_found.push((app.name.clone(), rel.version.clone()));
+            }
+        }
+        if newly_found.is_empty() {
+            return;
+        }
+        let (title, body) = if newly_found.len() == 1 {
+            let (name, ver) = &newly_found[0];
+            ("App update available".to_string(), format!("{name} {ver} is ready to update."))
+        } else {
+            let count = newly_found.len();
+            let names = newly_found
+                .iter()
+                .take(3)
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!("{count} app updates available"),
+                format!("{names} have updates ready in Shelf."),
+            )
+        };
+        self.set_toast(body.clone(), false);
+        if self.config.notify_on_updates {
+            platform::send_desktop_notification(&title, &body);
+        }
     }
 
     pub fn persist_state(&self) -> Result<(), String> {
@@ -1179,6 +1330,7 @@ impl ShelfApp {
 
     pub fn start_check_all_updates(&mut self) {
         self.start_check_all_updates_impl(true, true);
+        self.start_check_shelf_update();
     }
 
     pub fn start_check_all_updates_impl(&mut self, force: bool, sync_remote: bool) {
@@ -1920,14 +2072,8 @@ impl ShelfApp {
     }
 
     pub fn start_check_shelf_update(&self) {
-        let Some(repo) = self
-            .config
-            .shelf_self_repo
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return;
-        };
+        let repo = self_update::effective_self_repo(self.config.shelf_self_repo.as_deref())
+            .to_string();
         let token = self.config.github_token.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -2240,7 +2386,7 @@ impl ShelfApp {
         let self_repo_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(self.config.shelf_self_repo.clone().unwrap_or_default())
-                .placeholder("owner/Shelf")
+                .placeholder(self_update::DEFAULT_SHELF_SELF_REPO)
         });
 
         self.modal = ModalState::Settings(SettingsDraft {
@@ -2252,6 +2398,7 @@ impl ShelfApp {
             self_repo_input,
             enable_community_apps: self.config.enable_community_apps,
             check_on_startup: self.config.check_updates_on_startup,
+            notify_on_updates: self.config.notify_on_updates,
             create_shortcuts: self.config.create_start_menu_shortcuts,
             token_configured,
             clear_token_requested: false,
@@ -2898,6 +3045,7 @@ impl ShelfApp {
                                         "win-min",
                                         "window-minimize",
                                         WinCtrlAction::Minimize,
+                                        cx,
                                     ))
                                     .child(self.render_win_ctrl(
                                         "win-max",
@@ -2907,11 +3055,13 @@ impl ShelfApp {
                                             "window-maximize"
                                         },
                                         WinCtrlAction::Maximize,
+                                        cx,
                                     ))
                                     .child(self.render_win_ctrl(
                                         "win-close",
                                         "window-close",
                                         WinCtrlAction::Close,
+                                        cx,
                                     )),
                             ),
                     ),
@@ -3066,6 +3216,7 @@ impl ShelfApp {
         id: &'static str,
         icon: &'static str,
         action: WinCtrlAction,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_close = action == WinCtrlAction::Close;
         let tip = match action {
@@ -3103,11 +3254,15 @@ impl ShelfApp {
                     s.bg(c(BG_SURFACE_STRONG))
                 }
             })
-            .on_click(move |_, window, _| match action {
+            .on_click(cx.listener(move |app, _, window, _| match action {
                 WinCtrlAction::Minimize => window.minimize_window(),
                 WinCtrlAction::Maximize => platform::toggle_window_maximize(window),
-                WinCtrlAction::Close => window.remove_window(),
-            })
+                WinCtrlAction::Close => {
+                    app.capture_window_placement(window);
+                    let _ = app.persist_config();
+                    window.remove_window();
+                }
+            }))
             .child(
                 svg_icon(icon, 12., c(TEXT_MUTED)).when(is_close, |el| {
                     el.group_hover(id, |s| s.text_color(rgb(0xFFFFFF)))
@@ -3382,6 +3537,11 @@ impl ShelfApp {
             .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
             .on_click(cx.listener(move |app, _, _, cx| {
                 app.view_mode = mode;
+                app.config.view_mode = match mode {
+                    ViewMode::Grid => SavedViewMode::Grid,
+                    ViewMode::List => SavedViewMode::List,
+                };
+                let _ = app.persist_config();
                 cx.notify();
             }))
             .child(svg_icon(
@@ -3886,7 +4046,13 @@ impl ShelfApp {
                     .text_color(if active { c(TEXT_INK) } else { c(TEXT_MUTED) })
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.source_filter = mode;
+                        app.config.source_filter = match mode {
+                            SourceFilter::All => SavedSourceFilter::All,
+                            SourceFilter::Community => SavedSourceFilter::Community,
+                            SourceFilter::MyApps => SavedSourceFilter::MyApps,
+                        };
                         app.source_menu_open = false;
+                        let _ = app.persist_config();
                         cx.notify();
                     }))
                     .child(label)

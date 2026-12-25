@@ -319,6 +319,54 @@ impl ThemeMode {
     }
 }
 
+/// Persisted grid/list layout choice.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
+/// Persisted source filter choice.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedSourceFilter {
+    #[default]
+    All,
+    Community,
+    MyApps,
+}
+
+/// Persisted main window dimensions and maximized state.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WindowPlacement {
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl Default for WindowPlacement {
+    fn default() -> Self {
+        Self {
+            width: 1140,
+            height: 700,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowPlacement {
+    pub fn clamped(self) -> Self {
+        Self {
+            width: self.width.clamp(760, 7680),
+            height: self.height.clamp(520, 4320),
+            maximized: self.maximized,
+        }
+    }
+}
+
 /// User configuration persisted in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -337,6 +385,14 @@ pub struct ShelfConfig {
     pub shelf_self_repo: Option<String>,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default = "default_true")]
+    pub notify_on_updates: bool,
+    #[serde(default)]
+    pub window_placement: WindowPlacement,
+    #[serde(default)]
+    pub view_mode: SavedViewMode,
+    #[serde(default)]
+    pub source_filter: SavedSourceFilter,
 }
 
 impl Default for ShelfConfig {
@@ -352,6 +408,10 @@ impl Default for ShelfConfig {
             create_start_menu_shortcuts: true,
             shelf_self_repo: None,
             theme_mode: ThemeMode::System,
+            notify_on_updates: true,
+            window_placement: WindowPlacement::default(),
+            view_mode: SavedViewMode::Grid,
+            source_filter: SavedSourceFilter::All,
         }
     }
 }
@@ -1307,5 +1367,46 @@ mod tests {
             let parsed: ShelfConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed.theme_mode, mode);
         }
+    }
+
+    #[test]
+    fn window_view_source_and_notify_default_and_round_trip() {
+        let legacy: ShelfConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.notify_on_updates);
+        assert_eq!(legacy.window_placement, WindowPlacement::default());
+        assert_eq!(legacy.view_mode, SavedViewMode::Grid);
+        assert_eq!(legacy.source_filter, SavedSourceFilter::All);
+
+        let cfg = ShelfConfig {
+            notify_on_updates: false,
+            window_placement: WindowPlacement {
+                width: 1440,
+                height: 900,
+                maximized: true,
+            },
+            view_mode: SavedViewMode::List,
+            source_filter: SavedSourceFilter::MyApps,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: ShelfConfig = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.notify_on_updates);
+        assert_eq!(parsed.window_placement, cfg.window_placement);
+        assert_eq!(parsed.view_mode, SavedViewMode::List);
+        assert_eq!(parsed.source_filter, SavedSourceFilter::MyApps);
+
+        assert_eq!(
+            WindowPlacement {
+                width: 100,
+                height: 100,
+                maximized: true,
+            }
+            .clamped(),
+            WindowPlacement {
+                width: 760,
+                height: 520,
+                maximized: true,
+            }
+        );
     }
 }

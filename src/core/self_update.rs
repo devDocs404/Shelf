@@ -108,21 +108,36 @@ fn new_staged_path(exe: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Checks Shelf's configured GitHub repository for a newer version of Shelf itself.
-pub fn check_shelf_update(repo: &str, token: Option<&str>) -> Result<Option<ReleaseInfo>, String> {
-    let trimmed = repo.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let source = AppSource::GithubRelease {
-        repo: trimmed.to_string(),
+/// Default GitHub repository checked for Shelf self-updates when unset in Settings.
+pub const DEFAULT_SHELF_SELF_REPO: &str = "devDocs404/Shelf";
+
+/// Resolves the effective self-update repository slug (`configured` or [`DEFAULT_SHELF_SELF_REPO`]).
+pub fn effective_self_repo(configured: Option<&str>) -> &str {
+    configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SHELF_SELF_REPO)
+}
+
+pub(crate) fn shelf_release_source(repo: &str) -> AppSource {
+    AppSource::GithubRelease {
+        repo: repo.trim().to_string(),
         asset_patterns: vec!["*shelf*windows*x86_64*.exe".into(), "*shelf*.exe".into()],
         exclude_patterns: vec!["*setup*".into(), "*.sha256".into(), "*arm64*".into()],
         checksum_patterns: vec!["*.sha256".into(), "*checksum*".into()],
         executable: Some("shelf.exe".into()),
         install_kind: InstallKind::PortableExe,
         silent_args: None,
-    };
+    }
+}
+
+/// Checks Shelf's configured GitHub repository for a newer version of Shelf itself.
+pub fn check_shelf_update(repo: &str, token: Option<&str>) -> Result<Option<ReleaseInfo>, String> {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let source = shelf_release_source(trimmed);
     let info = fetch_latest_release(&source, None, token)?.into_info();
     if is_update_available(current_version(), &info.version) && info.selected_asset.is_some() {
         Ok(Some(info))
@@ -316,5 +331,40 @@ mod tests {
         fs::write(&old, b"old-binary").unwrap();
         assert!(cleanup_old_binary_at(&exe, 2, Duration::ZERO));
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn shelf_release_source_matches_real_v020_release_assets() {
+        use super::super::{
+            github::{select_best_windows_asset, select_checksum_asset},
+            model::ReleaseAsset,
+        };
+
+        let mk = |name: &str| ReleaseAsset {
+            name: name.into(),
+            download_url: format!("https://github.com/devDocs404/Shelf/releases/download/v0.2.0/{name}"),
+            api_url: None,
+            size: 1024,
+            content_type: None,
+            download_count: 0,
+        };
+        let assets = vec![
+            mk("SHA256SUMS.txt"),
+            mk("Shelf-v0.2.0-windows-x86_64-setup.exe"),
+            mk("Shelf-v0.2.0-windows-x86_64-setup.exe.sha256"),
+            mk("Shelf-windows-x86_64.exe"),
+            mk("Shelf-windows-x86_64.exe.sha256"),
+        ];
+        let source = shelf_release_source(effective_self_repo(None));
+        let (selected, kind) = select_best_windows_asset(&assets, &source, "x86_64");
+        let selected = selected.expect("should match standalone Shelf exe");
+        assert_eq!(selected.name, "Shelf-windows-x86_64.exe");
+        assert_eq!(kind, InstallKind::PortableExe);
+
+        let checksum = select_checksum_asset(&assets, &selected, &source)
+            .expect("should match standalone checksum");
+        assert_eq!(checksum.name, "Shelf-windows-x86_64.exe.sha256");
+        assert_eq!(effective_self_repo(Some("  ")), DEFAULT_SHELF_SELF_REPO);
+        assert_eq!(effective_self_repo(Some("custom/repo")), "custom/repo");
     }
 }

@@ -87,6 +87,7 @@ pub fn render_grid_card(
                                         .truncate()
                                         .child(app.name.clone()),
                                 )
+                                .when(app.user_added, |el| el.child(render_personal_badge()))
                                 .when(has_update, |el| {
                                     el.child(
                                         div()
@@ -214,6 +215,7 @@ pub fn render_list_row(
                                         .truncate()
                                         .child(app.name.clone()),
                                 )
+                                .when(app.user_added, |el| el.child(render_personal_badge()))
                                 .when(has_update, |el| {
                                     el.child(
                                         div()
@@ -469,6 +471,23 @@ pub fn render_app_icon(app_state: &ShelfApp, app: &CatalogApp, accent: Rgba, siz
         } else {
             initials
         })
+}
+
+pub(super) fn render_personal_badge() -> Div {
+    div()
+        .h(px(18.))
+        .px(px(7.))
+        .rounded(px(RADIUS_FULL))
+        .bg(c_alpha(PRIMARY, 0.10))
+        .border_1()
+        .border_color(c_alpha(PRIMARY, 0.22))
+        .flex()
+        .items_center()
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c(PRIMARY))
+        .flex_shrink_0()
+        .child("Personal")
 }
 
 fn render_version_figure(status: &AppStatus<'_>, release: Option<&ReleaseInfo>) -> Div {

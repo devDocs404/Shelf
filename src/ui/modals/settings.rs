@@ -78,6 +78,7 @@ pub(super) fn render_settings_modal(
     let theme_mode = draft.theme_mode;
     let enable_community = draft.enable_community_apps;
     let check_startup = draft.check_on_startup;
+    let notify_on_updates = draft.notify_on_updates;
     let create_shortcuts = draft.create_shortcuts;
     let token_configured = draft.token_configured;
     let clear_token_requested = draft.clear_token_requested;
@@ -143,7 +144,7 @@ pub(super) fn render_settings_modal(
         SettingsSection::General => div()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
@@ -230,6 +231,19 @@ pub(super) fn render_settings_modal(
                 cx.listener(|s, _, _, cx| {
                     if let ModalState::Settings(d) = &mut s.modal {
                         d.check_on_startup = !d.check_on_startup;
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(divider())
+            .child(toggle_row_with_hint(
+                "toggle-notify-updates",
+                "Desktop notifications",
+                "Notify when Shelf or installed apps have updates",
+                notify_on_updates,
+                cx.listener(|s, _, _, cx| {
+                    if let ModalState::Settings(d) = &mut s.modal {
+                        d.notify_on_updates = !d.notify_on_updates;
                     }
                     cx.notify();
                 }),
@@ -745,7 +759,7 @@ pub(super) fn render_settings_modal(
                     .child(field_label_with_info(
                         "info-self-repo",
                         "Shelf update repository",
-                        "GitHub owner/repo (e.g. devDocs404/Shelf) used to check for new Shelf releases. Leave empty to disable self-update checks.",
+                        "GitHub owner/repo checked for Shelf self-updates. Leave empty to use devDocs404/Shelf.",
                     ))
                     .child(input_box(&draft.self_repo_input, self_repo_focused))
                     .child(helper_caption(
@@ -1108,6 +1122,7 @@ pub(super) fn render_settings_modal(
                         let self_repo = d.self_repo_input.read(cx).value().to_string();
                         let enable_community = d.enable_community_apps;
                         let check_on_startup = d.check_on_startup;
+                        let notify_on_updates = d.notify_on_updates;
                         let create_shortcuts = d.create_shortcuts;
                         let clear_token_requested = d.clear_token_requested;
                         let next_theme_mode = d.theme_mode;
@@ -1139,6 +1154,7 @@ pub(super) fn render_settings_modal(
                         next_config.shelf_self_repo = normalized.shelf_self_repo;
                         next_config.enable_community_apps = enable_community;
                         next_config.check_updates_on_startup = check_on_startup;
+                        next_config.notify_on_updates = notify_on_updates;
                         next_config.create_start_menu_shortcuts = create_shortcuts;
                         next_config.theme_mode = next_theme_mode;
 
