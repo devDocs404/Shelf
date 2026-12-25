@@ -1,18 +1,17 @@
 name: Release
 
+# A tag builds, tests and publishes. Started by hand on a branch, it does everything but publish.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v0.2.0)"
-        required: false
-        default: "v0.2.0"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
   build-windows:
@@ -38,7 +37,7 @@ jobs:
       - name: Package Windows Assets
         shell: pwsh
         env:
-          EXPECTED_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          EXPECTED_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: ./scripts/package.ps1 -SkipBuild
 
       - name: Verify Windows Installer
@@ -80,13 +79,16 @@ jobs:
 
       - name: Package macOS Assets
         env:
-          EXPECTED_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          EXPECTED_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
           APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: bash scripts/package-macos.sh --universal --skip-build
+
+      - name: Verify macOS App
+        run: bash scripts/test-macos.sh dist
 
       - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v4
@@ -137,7 +139,7 @@ jobs:
 
       - name: Package Linux Assets (.AppImage, .deb, .rpm, .tar.gz)
         env:
-          EXPECTED_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          EXPECTED_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: bash scripts/package-linux.sh --skip-build
 
       - name: Upload Linux Artifacts
@@ -154,15 +156,96 @@ jobs:
             dist/Shelf-linux-*.tar.gz
             dist/Shelf-linux-*.tar.gz.sha256
 
-  publish:
-    needs: [build-windows, build-macos, build-linux]
+  build-arch:
+    needs: build-linux
     runs-on: ubuntu-latest
+    container: archlinux:base-devel
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: dist
+
+      - name: Package for Arch Linux
+        run: bash scripts/package-arch.sh dist
+
+      - name: Upload Arch Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-arch
+          path: |
+            dist/Shelf-v*-linux-*.pkg.tar.zst
+            dist/Shelf-v*-linux-*.pkg.tar.zst.sha256
+
+  test-linux:
+    needs: build-arch
+    name: Install on ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - debian:12
+          - fedora:latest
+          - opensuse/tumbleweed
+          - archlinux:latest
+    steps:
+      # openSUSE's image lacks what the next steps unpack with.
+      - if: startsWith(matrix.image, 'opensuse')
+        run: zypper --non-interactive --quiet install tar gzip
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-{linux,arch}
+          path: dist
+          merge-multiple: true
+
+      - name: Install, open and remove Shelf
+        run: bash scripts/test-linux-package.sh dist
+
+  publish:
+    needs: [build-windows, build-macos, build-linux, build-arch, test-linux]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Download All Platform Artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
+
+      - name: Check that nothing is missing
+        run: |
+          cd dist
+          tag="${{ github.ref_name }}"
+          for file in \
+            "Shelf-$tag-windows-x86_64-setup.exe" Shelf-windows-x86_64.exe \
+            "Shelf-$tag-macos-universal.dmg" Shelf-macos-universal.tar.gz \
+            "Shelf-$tag-linux-x86_64."{AppImage,deb,rpm,pkg.tar.zst} Shelf-linux-x86_64.tar.gz
+          do
+            sha256sum --check --strict "$file.sha256"
+          done
+
+      - name: Take the notes from the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v version="$version" '
+            /^## / { inside = ($2 == version); next }
+            inside
+          ' CHANGELOG.md > notes.md
+          grep -q . notes.md
 
       - name: Generate Combined SHA256SUMS.txt
         run: |
@@ -173,7 +256,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          name: Shelf ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          generate_release_notes: true
+          tag_name: ${{ github.ref_name }}
+          name: Shelf ${{ github.ref_name }}
+          body_path: notes.md
           files: dist/*
+          fail_on_unmatched_files: true

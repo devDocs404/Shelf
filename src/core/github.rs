@@ -1267,6 +1267,9 @@ fn is_non_installable_or_other_os(lower: &str, os: TargetOs) -> bool {
         ".dwp",
         ".pdb",
         ".dsym",
+        // Arch Linux packages, which pacman installs.
+        ".pkg.tar.zst",
+        ".pkg.tar.xz",
     ];
     if COMMON_NON_INSTALL_EXTS
         .iter()
@@ -2308,6 +2311,7 @@ mod tests {
             asset("Shelf-v0.3.0-linux-x86_64.AppImage"),
             asset("Shelf-v0.3.0-linux-x86_64.deb"),
             asset("Shelf-v0.3.0-linux-x86_64.rpm"),
+            asset("Shelf-v0.3.0-linux-x86_64.pkg.tar.zst"),
             asset("Shelf-linux-x86_64.tar.gz"),
             asset("Shelf-v0.3.0-linux-aarch64.AppImage"),
             asset("SHA256SUMS.txt"),

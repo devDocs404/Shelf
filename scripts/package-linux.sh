@@ -79,6 +79,7 @@ chmod 0755 "${TAR_STAGE}/shelf"
 cp "${ROOT}/installer/linux/shelf.desktop" "${TAR_STAGE}/shelf.desktop"
 cp "${ROOT}/assets/shelf-256.png" "${TAR_STAGE}/shelf-256.png"
 cp "${ROOT}/LICENSE" "${TAR_STAGE}/LICENSE"
+cp "${ROOT}/installer/linux/io.github.devdocs404.shelf.metainfo.xml" "${TAR_STAGE}/"
 TAR_NAME="Shelf-linux-${ARCH}.tar.gz"
 tar -C "${TAR_STAGE}" -czf "${OUT_DIR}/${TAR_NAME}" .
 PRODUCED+=("${TAR_NAME}")
@@ -105,7 +106,7 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: devDocs404 <https://github.com/devDocs404/Shelf>
-Depends: libc6, libxkbcommon0, libxcb1, libvulkan1
+Depends: libc6 (>= 2.35), libgcc-s1, libdbus-1-3, libfontconfig1, libfreetype6, libvulkan1, libwayland-client0, libxcb1, libxkbcommon0, libxkbcommon-x11-0
 Description: Ultra-light native Rust app catalog and launcher
  Discover open-source desktop apps from GitHub Releases, track personal
  repositories or sync a personal shelf.json, and manage updates cleanly.

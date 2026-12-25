@@ -5,7 +5,9 @@ Summary:        Ultra-light native Rust app catalog and launcher
 License:        MIT
 URL:            https://github.com/devDocs404/Shelf
 BuildArch:      %{_arch}
-Requires:       libxkbcommon, libxcb, vulkan-loader
+# Found by library, since Fedora and openSUSE name these packages differently. rpmbuild adds the
+# libraries Shelf is linked to by itself.
+Requires:       libvulkan.so.1()(64bit), libwayland-client.so.0()(64bit)
 
 %description
 Discover open-source desktop apps from GitHub Releases, track personal

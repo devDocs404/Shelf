@@ -22,7 +22,17 @@ Download the latest artifacts from [GitHub Releases](https://github.com/devDocs4
 
 - **Windows**: `Shelf-v<version>-windows-x86_64-setup.exe` (recommended per-user installer) or standalone `Shelf-windows-x86_64.exe`.
 - **macOS (Universal arm64 + x86_64)**: `Shelf-v<version>-macos-universal.dmg` (drag `Shelf.app` to Applications) or `Shelf-macos-universal.tar.gz`.
-- **Linux (`x86_64`)**: `Shelf-v<version>-linux-x86_64.AppImage` (self-updatable), `.deb`, `.rpm`, or `Shelf-linux-x86_64.tar.gz`.
+- **Linux (`x86_64`)**, with a Vulkan graphics driver:
+
+  | System | File | Install with |
+  | --- | --- | --- |
+  | Ubuntu 22.04+, Debian 12+ | `.deb` | `sudo apt install ./Shelf-v*.deb` |
+  | Fedora | `.rpm` | `sudo dnf install ./Shelf-v*.rpm` |
+  | openSUSE | `.rpm` | `sudo zypper install --allow-unsigned-rpm ./Shelf-v*.rpm` |
+  | Arch, Manjaro | `.pkg.tar.zst` | `sudo pacman -U ./Shelf-v*.pkg.tar.zst` |
+  | Any other | `.AppImage` (updates itself) or `Shelf-linux-x86_64.tar.gz` | `chmod +x`, then open it |
+
+The macOS app is not notarized by Apple. The first time, open it, then choose **Open Anyway** in System Settings → Privacy & Security.
 
 ## Data Storage & Privacy
 
