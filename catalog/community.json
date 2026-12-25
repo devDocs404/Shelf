@@ -46,7 +46,6 @@
         "type": "github_release",
         "repo": "devDocs404/Notepad",
         "asset_patterns": [
-          "*portable.zip",
           "*setup.exe"
         ],
         "exclude_patterns": [
@@ -58,7 +57,12 @@
           "*checksums*"
         ],
         "executable": "Notepad.exe",
-        "install_kind": "auto"
+        "install_kind": "nsis_installer",
+        "silent_args": [
+          "/VERYSILENT",
+          "/SUPPRESSMSGBOXES",
+          "/NORESTART"
+        ]
       }
     },
     {
