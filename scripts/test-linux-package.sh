@@ -2,11 +2,13 @@
 # Installs a Linux package the way a person would, opens Shelf on a virtual screen, then removes
 # it again. Run as root in a throwaway container. Usage: test-linux-package.sh <dist directory>
 set -euo pipefail
+trap 'echo "Stopped at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$(cd "$1" && pwd)"
-VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([0-9.]+)"/\1/p' "${ROOT}/Cargo.toml" | head -n 1)"
-BASE="${DIST}/Shelf-v${VERSION}-linux-x86_64"
+# Not VERSION, which os-release sets as well.
+SHELF_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([0-9.]+)"/\1/p' "${ROOT}/Cargo.toml" | head -n 1)"
+BASE="${DIST}/Shelf-v${SHELF_VERSION}-linux-x86_64"
 # shellcheck disable=SC1091
 . /etc/os-release
 echo "== ${PRETTY_NAME}"
@@ -46,7 +48,7 @@ check_version() {
   local got
   got="$("$@" --version)"
   echo "${1##*/}: ${got}"
-  [[ "${got}" == "shelf ${VERSION}" ]]
+  [[ "${got}" == "shelf ${SHELF_VERSION}" ]]
 }
 
 check_version /usr/bin/shelf
