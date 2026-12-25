@@ -29,6 +29,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run Tests
+        if: ${{ !cancelled() }}
         run: cargo test --locked
 
       - name: Build Release Binary
@@ -70,6 +71,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run Tests
+        if: ${{ !cancelled() }}
         run: cargo test --locked
 
       - name: Build macOS Universal Release Binaries
@@ -132,6 +134,7 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run Tests
+        if: ${{ !cancelled() }}
         run: cargo test --locked
 
       - name: Build Linux Release Binary

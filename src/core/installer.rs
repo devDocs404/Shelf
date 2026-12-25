@@ -1925,7 +1925,7 @@ mod tests {
     fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let f = fs::File::create(path).unwrap();
         let mut w = zip::ZipWriter::new(f);
-        let opts = SimpleFileOptions::default();
+        let opts = SimpleFileOptions::default().unix_permissions(0o755);
         for (name, bytes) in entries {
             w.start_file(*name, opts).unwrap();
             w.write_all(bytes).unwrap();
@@ -2402,6 +2402,7 @@ mod tests {
         let sub = root.join("bin");
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("good.exe"), b"exe").unwrap();
+        set_unix_executable(&sub.join("good.exe")).unwrap();
 
         let mut deep = root.join("deep");
         for i in 0..=(super::super::storage::MAX_WALK_DEPTH + 2) {
@@ -2409,6 +2410,7 @@ mod tests {
         }
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("too-deep.exe"), vec![0u8; 4096]).unwrap();
+        set_unix_executable(&deep.join("too-deep.exe")).unwrap();
 
         #[cfg(windows)]
         let junction = sub.join("loop");

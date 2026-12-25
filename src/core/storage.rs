@@ -525,17 +525,11 @@ pub(crate) fn is_symlink_or_reparse(path: &Path) -> bool {
 }
 
 fn is_link(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
+    #[cfg(windows)]
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return true;
     }
-    #[cfg(windows)]
-    {
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    meta.file_type().is_symlink()
 }
 
 fn clear_dir_entries(dir: &Path) {

@@ -262,12 +262,7 @@ pub fn detect_system_light_theme() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn detect_system_light_theme() -> bool {
-    if let Ok(theme) = std::env::var("GTK_THEME") {
-        if theme.to_ascii_lowercase().contains("dark") {
-            return false;
-        }
-    }
-    true
+    !std::env::var("GTK_THEME").is_ok_and(|theme| theme.to_ascii_lowercase().contains("dark"))
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
