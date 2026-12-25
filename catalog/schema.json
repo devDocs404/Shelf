@@ -4,6 +4,50 @@
   "type": "object",
   "required": ["version", "name", "apps"],
   "additionalProperties": false,
+  "definitions": {
+    "platformInstaller": {
+      "type": "object",
+      "required": ["asset_patterns", "executable", "install_kind"],
+      "additionalProperties": false,
+      "properties": {
+        "asset_patterns": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exclude_patterns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "checksum_patterns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "executable": {
+          "type": "string",
+          "minLength": 1
+        },
+        "install_kind": {
+          "type": "string",
+          "enum": [
+            "nsis_installer",
+            "msi_installer",
+            "macos_dmg",
+            "macos_app_zip",
+            "macos_pkg",
+            "linux_appimage",
+            "linux_tarball",
+            "linux_deb",
+            "linux_rpm"
+          ]
+        },
+        "silent_args": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        }
+      }
+    }
+  },
   "properties": {
     "version": {
       "type": "integer",
@@ -87,11 +131,30 @@
               },
               "install_kind": {
                 "type": "string",
-                "enum": ["nsis_installer", "msi_installer"]
+                "enum": [
+                  "nsis_installer",
+                  "msi_installer",
+                  "macos_dmg",
+                  "macos_app_zip",
+                  "macos_pkg",
+                  "linux_appimage",
+                  "linux_tarball",
+                  "linux_deb",
+                  "linux_rpm"
+                ]
               },
               "silent_args": {
                 "type": ["array", "null"],
                 "items": { "type": "string" }
+              },
+              "platforms": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "windows": { "$ref": "#/definitions/platformInstaller" },
+                  "macos": { "$ref": "#/definitions/platformInstaller" },
+                  "linux": { "$ref": "#/definitions/platformInstaller" }
+                }
               }
             }
           }

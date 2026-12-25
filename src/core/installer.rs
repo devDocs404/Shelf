@@ -111,16 +111,23 @@ pub fn install_staged_artifact(
     on_progress: impl Fn(TaskProgress),
 ) -> Result<InstalledApp, String> {
     let app_id = validate_app_id(&app.id)?;
-    let AppSource::GithubRelease {
-        executable,
-        silent_args,
-        ..
-    } = &app.source;
+    let resolved_cfg = app
+        .source
+        .resolve_for_os(super::model::TargetOs::current(), !app.user_added);
+    let (executable, silent_args) = match resolved_cfg {
+        Some(cfg) => (cfg.executable, cfg.silent_args),
+        None => match &app.source {
+            AppSource::GithubRelease {
+                executable,
+                silent_args,
+                ..
+            } => (executable.clone(), silent_args.clone()),
+        },
+    };
 
     let kind = release.detected_kind;
     let payload_dir = stage_root.join("payload");
-    fs::create_dir_all(&payload_dir)
-        .map_err(|e| format!("Failed creating payload dir: {e}"))?;
+    fs::create_dir_all(&payload_dir).map_err(|e| format!("Failed creating payload dir: {e}"))?;
 
     let mut installed = match kind {
         InstallKind::PortableExe => {
@@ -152,6 +159,47 @@ pub fn install_staged_artifact(
                 id: app_id.to_string(),
                 version: release.version.clone(),
                 install_kind: InstallKind::PortableExe,
+                install_dir: target_dir.clone(),
+                executable_path: target_dir.join(exe_name),
+                uninstall_command: None,
+                sha256: Some(computed_sha.to_string()),
+                shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
+                installed_at_unix: unix_now(),
+                name: Some(app.name.clone()),
+                author: Some(app.author.clone()),
+                repo: Some(app.source.repo().to_string()),
+                was_community: !app.user_added,
+            }
+        }
+        InstallKind::PortableBinary | InstallKind::LinuxAppImage => {
+            on_progress(TaskProgress {
+                phase: TaskPhase::Installing,
+                bytes_done: 0,
+                bytes_total: None,
+                message: format!("Installing {}", app.name),
+            });
+            let fallback_name = artifact_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app")
+                .to_string();
+            let exe_name = executable
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_name);
+            let exe_name = validate_filename(&exe_name)?;
+            let staged_exe = payload_dir.join(exe_name);
+            fs::copy(artifact_path, &staged_exe)
+                .map_err(|e| format!("Failed staging executable: {e}"))?;
+            set_unix_executable(&staged_exe)?;
+
+            let target_dir = paths.apps_dir.join(app_id);
+            atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
+
+            InstalledApp {
+                id: app_id.to_string(),
+                version: release.version.clone(),
+                install_kind: kind,
                 install_dir: target_dir.clone(),
                 executable_path: target_dir.join(exe_name),
                 uninstall_command: None,
@@ -204,6 +252,108 @@ pub fn install_staged_artifact(
                 was_community: !app.user_added,
             }
         }
+        InstallKind::LinuxTarball | InstallKind::MacosAppZip => {
+            on_progress(TaskProgress {
+                phase: TaskPhase::Extracting,
+                bytes_done: 0,
+                bytes_total: None,
+                message: format!("Extracting {}", app.name),
+            });
+            let extract_dir = stage_root.join("extract");
+            let lower_name = artifact_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if lower_name.ends_with(".zip") {
+                extract_zip_safe_with_limits(
+                    artifact_path,
+                    &extract_dir,
+                    MAX_ZIP_ENTRIES,
+                    MAX_ZIP_TOTAL_BYTES,
+                    true,
+                )?;
+            } else {
+                extract_tar_safe(artifact_path, &extract_dir)?;
+            }
+
+            let unwrapped = unwrap_single_root_dir(&extract_dir)?;
+            // Preserve a single root `.app` bundle directory intact instead of flattening its Contents/.
+            let is_app_bundle = unwrapped
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+            if is_app_bundle {
+                let bundle_name = unwrapped
+                    .file_name()
+                    .ok_or_else(|| "Invalid .app bundle name".to_string())?;
+                fs::rename(&unwrapped, payload_dir.join(bundle_name))
+                    .map_err(|e| format!("Failed staging app bundle: {e}"))?;
+            } else {
+                move_dir_contents(&unwrapped, &payload_dir)?;
+            }
+
+            let rel_exe = find_main_executable(&payload_dir, executable.as_deref())?;
+            let staged_exe = payload_dir.join(&rel_exe);
+            if staged_exe.is_file() {
+                set_unix_executable(&staged_exe)?;
+            }
+            on_progress(TaskProgress {
+                phase: TaskPhase::Installing,
+                bytes_done: 0,
+                bytes_total: None,
+                message: format!("Activating {}", app.name),
+            });
+
+            let target_dir = paths.apps_dir.join(app_id);
+            atomic_swap_dir(&payload_dir, &target_dir, &app.name)?;
+
+            InstalledApp {
+                id: app_id.to_string(),
+                version: release.version.clone(),
+                install_kind: kind,
+                install_dir: target_dir.clone(),
+                executable_path: target_dir.join(rel_exe),
+                uninstall_command: None,
+                sha256: Some(computed_sha.to_string()),
+                shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
+                installed_at_unix: unix_now(),
+                name: Some(app.name.clone()),
+                author: Some(app.author.clone()),
+                repo: Some(app.source.repo().to_string()),
+                was_community: !app.user_added,
+            }
+        }
+        InstallKind::MacosDmg => install_macos_dmg(
+            paths,
+            app,
+            release,
+            artifact_path,
+            &payload_dir,
+            executable.as_deref(),
+            computed_sha,
+            existing,
+            &on_progress,
+        )?,
+        InstallKind::MacosPkg => install_macos_pkg(
+            app,
+            release,
+            artifact_path,
+            executable.as_deref(),
+            computed_sha,
+            existing,
+            &on_progress,
+        )?,
+        InstallKind::LinuxDeb | InstallKind::LinuxRpm => install_linux_package(
+            app,
+            release,
+            artifact_path,
+            kind,
+            executable.as_deref(),
+            computed_sha,
+            existing,
+            &on_progress,
+        )?,
         InstallKind::NsisInstaller | InstallKind::MsiInstaller | InstallKind::Auto => {
             on_progress(TaskProgress {
                 phase: TaskPhase::Installing,
@@ -225,22 +375,336 @@ pub fn install_staged_artifact(
     };
 
     if kind.is_portable() && config.create_start_menu_shortcuts {
-        ensure_start_menu_shortcut(app, &mut installed);
+        ensure_start_menu_shortcut(paths, app, &mut installed);
     }
 
     Ok(installed)
 }
 
-fn ensure_start_menu_shortcut(app: &CatalogApp, installed: &mut InstalledApp) {
-    if let Some(dir) = platform::start_menu_shelf_dir() {
-        let safe_name = sanitize_path_label(&app.name);
-        let lnk = dir.join(format!("{safe_name}.lnk"));
-        if platform::create_shortcut(&installed.executable_path, &lnk, &app.tagline).is_ok()
-            && !installed.shortcuts.contains(&lnk)
+fn ensure_start_menu_shortcut(
+    paths: &StoragePaths,
+    app: &CatalogApp,
+    installed: &mut InstalledApp,
+) {
+    if let Some(shortcut_path) = platform::app_menu_shortcut_path(&app.id, &app.name) {
+        let icon_path = paths.icons_dir.join(format!("{}.png", app.id));
+        let icon_opt = icon_path.exists().then_some(icon_path.as_path());
+        if platform::create_app_shortcut(
+            &installed.executable_path,
+            &shortcut_path,
+            &app.name,
+            &app.tagline,
+            icon_opt,
+            &app.category,
+        )
+        .is_ok()
+            && !installed.shortcuts.contains(&shortcut_path)
         {
-            installed.shortcuts.push(lnk);
+            installed.shortcuts.push(shortcut_path);
         }
     }
+}
+
+fn set_unix_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("Failed reading permissions for {}: {e}", path.display()))?;
+        let mut perms = meta.permissions();
+        perms.set_mode(perms.mode() | 0o755);
+        fs::set_permissions(path, perms)
+            .map_err(|e| format!("Failed setting executable bit on {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
+fn install_macos_dmg(
+    paths: &StoragePaths,
+    app: &CatalogApp,
+    release: &ReleaseInfo,
+    artifact_path: &Path,
+    payload_dir: &Path,
+    executable: Option<&str>,
+    computed_sha: &str,
+    existing: Option<&InstalledApp>,
+    on_progress: &impl Fn(TaskProgress),
+) -> Result<InstalledApp, String> {
+    on_progress(TaskProgress {
+        phase: TaskPhase::Extracting,
+        bytes_done: 0,
+        bytes_total: None,
+        message: format!("Mounting {} image", app.name),
+    });
+    let mount = platform::macos::mount_dmg(artifact_path)?;
+    let mut app_bundle: Option<PathBuf> = None;
+    for entry in fs::read_dir(mount.path())
+        .map_err(|e| format!("Failed reading mounted DMG: {e}"))?
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            app_bundle = Some(p);
+            break;
+        }
+    }
+    let src_bundle = app_bundle
+        .ok_or_else(|| format!("No .app bundle found inside {}", artifact_path.display()))?;
+    let bundle_name = src_bundle
+        .file_name()
+        .ok_or_else(|| "Invalid .app bundle name".to_string())?;
+    let dst_bundle = payload_dir.join(bundle_name);
+    copy_dir_preserving_symlinks(&src_bundle, &dst_bundle)?;
+    drop(mount);
+
+    let target_dir = paths.apps_dir.join(validate_app_id(&app.id)?);
+    on_progress(TaskProgress {
+        phase: TaskPhase::Installing,
+        bytes_done: 0,
+        bytes_total: None,
+        message: format!("Activating {}", app.name),
+    });
+    atomic_swap_dir(payload_dir, &target_dir, &app.name)?;
+
+    let final_exe = executable
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|_| {
+            let cand = target_dir.join(bundle_name);
+            cand.exists().then_some(cand)
+        })
+        .unwrap_or_else(|| target_dir.join(bundle_name));
+
+    Ok(InstalledApp {
+        id: app.id.clone(),
+        version: release.version.clone(),
+        install_kind: InstallKind::MacosDmg,
+        install_dir: target_dir,
+        executable_path: final_exe,
+        uninstall_command: None,
+        sha256: Some(computed_sha.to_string()),
+        shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
+        installed_at_unix: unix_now(),
+        name: Some(app.name.clone()),
+        author: Some(app.author.clone()),
+        repo: Some(app.source.repo().to_string()),
+        was_community: !app.user_added,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn copy_dir_preserving_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    let src_meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(
+        dst,
+        fs::Permissions::from_mode(src_meta.permissions().mode()),
+    );
+    for entry in fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let s = entry.path();
+        let d = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&s).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&s).map_err(|e| e.to_string())?;
+            symlink(&target, &d)
+                .map_err(|e| format!("Failed copying symlink {}: {e}", d.display()))?;
+        } else if meta.is_dir() {
+            copy_dir_preserving_symlinks(&s, &d)?;
+        } else {
+            fs::copy(&s, &d).map_err(|e| format!("Failed copying {}: {e}", s.display()))?;
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(meta.permissions().mode()));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "macos"))]
+fn install_macos_dmg(
+    _paths: &StoragePaths,
+    _app: &CatalogApp,
+    _release: &ReleaseInfo,
+    _artifact_path: &Path,
+    _payload_dir: &Path,
+    _executable: Option<&str>,
+    _computed_sha: &str,
+    _existing: Option<&InstalledApp>,
+    _on_progress: &impl Fn(TaskProgress),
+) -> Result<InstalledApp, String> {
+    Err("macOS .dmg installers are only supported on macOS".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
+fn install_macos_pkg(
+    app: &CatalogApp,
+    release: &ReleaseInfo,
+    artifact_path: &Path,
+    executable: Option<&str>,
+    computed_sha: &str,
+    existing: Option<&InstalledApp>,
+    on_progress: &impl Fn(TaskProgress),
+) -> Result<InstalledApp, String> {
+    on_progress(TaskProgress {
+        phase: TaskPhase::Installing,
+        bytes_done: 0,
+        bytes_total: None,
+        message: format!("Installing {}", app.name),
+    });
+    let output = Command::new("installer")
+        .args(["-pkg"])
+        .arg(artifact_path)
+        .args(["-target", "CurrentUserHomeDirectory"])
+        .output()
+        .map_err(|e| format!("Failed launching macOS installer: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "macOS package installer failed (may require administrator rights): {}",
+            stderr.trim()
+        ));
+    }
+    let home_apps = directories::UserDirs::new()
+        .map(|u| u.home_dir().join("Applications"))
+        .unwrap_or_else(|| PathBuf::from("/Applications"));
+    let exe_name = executable
+        .and_then(|s| validate_filename(s).ok())
+        .unwrap_or("app");
+    let install_dir = existing
+        .map(|e| e.install_dir.clone())
+        .unwrap_or_else(|| home_apps.clone());
+    let executable_path = existing
+        .map(|e| e.executable_path.clone())
+        .unwrap_or_else(|| install_dir.join(exe_name));
+    Ok(InstalledApp {
+        id: app.id.clone(),
+        version: release.version.clone(),
+        install_kind: InstallKind::MacosPkg,
+        install_dir,
+        executable_path,
+        uninstall_command: existing.and_then(|e| e.uninstall_command.clone()),
+        sha256: Some(computed_sha.to_string()),
+        shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
+        installed_at_unix: unix_now(),
+        name: Some(app.name.clone()),
+        author: Some(app.author.clone()),
+        repo: Some(app.source.repo().to_string()),
+        was_community: !app.user_added,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "macos"))]
+fn install_macos_pkg(
+    _app: &CatalogApp,
+    _release: &ReleaseInfo,
+    _artifact_path: &Path,
+    _executable: Option<&str>,
+    _computed_sha: &str,
+    _existing: Option<&InstalledApp>,
+    _on_progress: &impl Fn(TaskProgress),
+) -> Result<InstalledApp, String> {
+    Err("macOS .pkg installers are only supported on macOS".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "linux")]
+fn install_linux_package(
+    app: &CatalogApp,
+    release: &ReleaseInfo,
+    artifact_path: &Path,
+    kind: InstallKind,
+    executable: Option<&str>,
+    computed_sha: &str,
+    existing: Option<&InstalledApp>,
+    on_progress: &impl Fn(TaskProgress),
+) -> Result<InstalledApp, String> {
+    on_progress(TaskProgress {
+        phase: TaskPhase::Installing,
+        bytes_done: 0,
+        bytes_total: None,
+        message: format!("Installing {}", app.name),
+    });
+    let path_str = artifact_path
+        .to_str()
+        .ok_or_else(|| "Package path must be valid UTF-8".to_string())?;
+    let (pkg_name, uninstall_cmd) = if kind == InstallKind::LinuxDeb {
+        let out = Command::new("dpkg-deb")
+            .args(["-f", path_str, "Package"])
+            .output()
+            .map_err(|e| format!("Failed inspecting .deb package: {e}"))?;
+        let pkg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if pkg.is_empty()
+            || !pkg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
+        {
+            return Err("Could not determine valid Debian package name".into());
+        }
+        platform::linux::run_privileged(&["apt-get", "install", "-y", path_str])?;
+        (pkg.clone(), format!("apt-get remove -y {pkg}"))
+    } else {
+        let out = Command::new("rpm")
+            .args(["-qp", "--qf", "%{NAME}", path_str])
+            .output()
+            .map_err(|e| format!("Failed inspecting .rpm package: {e}"))?;
+        let pkg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if pkg.is_empty()
+            || !pkg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
+        {
+            return Err("Could not determine valid RPM package name".into());
+        }
+        platform::linux::run_privileged(&["dnf", "install", "-y", path_str])?;
+        (pkg.clone(), format!("dnf remove -y {pkg}"))
+    };
+
+    let exe_name = executable
+        .and_then(|s| validate_filename(s).ok())
+        .unwrap_or(&pkg_name);
+    let exe_path = PathBuf::from("/usr/bin").join(exe_name);
+    Ok(InstalledApp {
+        id: app.id.clone(),
+        version: release.version.clone(),
+        install_kind: kind,
+        install_dir: PathBuf::from("/usr/bin"),
+        executable_path: exe_path,
+        uninstall_command: Some(uninstall_cmd),
+        sha256: Some(computed_sha.to_string()),
+        shortcuts: existing.map(|e| e.shortcuts.clone()).unwrap_or_default(),
+        installed_at_unix: unix_now(),
+        name: Some(app.name.clone()),
+        author: Some(app.author.clone()),
+        repo: Some(app.source.repo().to_string()),
+        was_community: !app.user_added,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "linux"))]
+fn install_linux_package(
+    _app: &CatalogApp,
+    _release: &ReleaseInfo,
+    _artifact_path: &Path,
+    _kind: InstallKind,
+    _executable: Option<&str>,
+    _computed_sha: &str,
+    _existing: Option<&InstalledApp>,
+    _on_progress: &impl Fn(TaskProgress),
+) -> Result<InstalledApp, String> {
+    Err("Linux .deb/.rpm packages are only supported on Linux".into())
 }
 
 pub(crate) fn build_native_installer_args(
@@ -596,9 +1060,7 @@ pub fn uninstall_app(
             }
             if let Err(err) = fs::remove_dir_all(&trash) {
                 let _ = fs::rename(&trash, &installed.install_dir);
-                return Err(format!(
-                    "Could not finish deleting {app_name} files: {err}"
-                ));
+                return Err(format!("Could not finish deleting {app_name} files: {err}"));
             }
         }
         for shortcut in &installed.shortcuts {
@@ -609,9 +1071,22 @@ pub fn uninstall_app(
 
     let Some(cmd) = &installed.uninstall_command else {
         return Err(format!(
-            "No uninstall command recorded for {app_name}. Uninstall it via Windows Settings > Installed apps."
+            "No uninstall command recorded for {app_name}. Uninstall it via your OS settings or package manager."
         ));
     };
+
+    #[cfg(target_os = "linux")]
+    if matches!(
+        installed.install_kind,
+        InstallKind::LinuxDeb | InstallKind::LinuxRpm
+    ) {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        platform::linux::run_privileged(&parts)?;
+        for shortcut in &installed.shortcuts {
+            platform::remove_shortcut(shortcut);
+        }
+        return Ok(());
+    }
 
     let adjusted = prepare_silent_uninstall_command(cmd);
     platform::run_silent_command(&adjusted)?;
@@ -782,10 +1257,7 @@ pub fn verify_remote_checksum(
         .call()
         .map_err(|e| format!("Failed fetching checksum {}: {e}", checksum_asset.name))?;
     if resp.status().as_u16() != 200 {
-        return Err(format!(
-            "Checksum download HTTP {}",
-            resp.status().as_u16()
-        ));
+        return Err(format!("Checksum download HTTP {}", resp.status().as_u16()));
     }
 
     let text = resp
@@ -798,7 +1270,54 @@ pub fn verify_remote_checksum(
 
 /// Safely extracts a ZIP archive into `dest`, rejecting Zip-Slip, symlinks, and zip bombs.
 pub fn extract_zip_safe(zip_path: &Path, dest: &Path) -> Result<(), String> {
-    extract_zip_safe_with_limits(zip_path, dest, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_BYTES)
+    extract_zip_safe_with_limits(zip_path, dest, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_BYTES, false)
+}
+
+fn validate_safe_relative_path(rel: &Path) -> Result<(), String> {
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let seg_str = seg
+                    .to_str()
+                    .ok_or_else(|| format!("Rejected non-UTF-8 archive path: {}", rel.display()))?;
+                validate_filename(seg_str)
+                    .map_err(|_| format!("Rejected unsafe archive path: {}", rel.display()))?;
+            }
+            _ => return Err(format!("Rejected unsafe archive path: {}", rel.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a relative symlink placed at `link_rel` pointing to `target` never escapes the archive root.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn is_safe_internal_symlink(link_rel: &Path, target: &Path) -> bool {
+    if target.is_absolute() || target.as_os_str().is_empty() {
+        return false;
+    }
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(parent) = link_rel.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(seg) => stack.push(seg.to_os_string()),
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+    }
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn extract_zip_safe_with_limits(
@@ -806,6 +1325,7 @@ fn extract_zip_safe_with_limits(
     dest: &Path,
     max_entries: usize,
     max_total_bytes: u64,
+    allow_internal_symlinks: bool,
 ) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| format!("Failed creating extract dir: {e}"))?;
     let file = fs::File::open(zip_path)
@@ -822,42 +1342,64 @@ fn extract_zip_safe_with_limits(
 
     let mut total_written: u64 = 0;
     for i in 0..archive.len() {
-        let entry = archive
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed reading ZIP entry #{i}: {e}"))?;
-
-        if entry.is_symlink() {
-            return Err(format!("Rejected symlink entry in ZIP: {}", entry.name()));
-        }
 
         let rel = entry
             .enclosed_name()
             .ok_or_else(|| format!("Rejected unsafe ZIP entry path: {}", entry.name()))?
             .to_path_buf();
 
-        // Extra defense-in-depth check on every path component (including Windows reserved names).
-        for comp in rel.components() {
-            match comp {
-                Component::Normal(seg) => {
-                    let seg_str = seg
-                        .to_str()
-                        .ok_or_else(|| format!("Rejected non-UTF-8 ZIP path: {}", rel.display()))?;
-                    validate_filename(seg_str)
-                        .map_err(|_| format!("Rejected unsafe ZIP path: {}", rel.display()))?;
+        validate_safe_relative_path(&rel)?;
+
+        let out_path = dest.join(&rel);
+        if entry.is_symlink() {
+            if !allow_internal_symlinks {
+                return Err(format!("Rejected symlink entry in ZIP: {}", entry.name()));
+            }
+            #[cfg(unix)]
+            {
+                let mut target_str = String::new();
+                entry
+                    .read_to_string(&mut target_str)
+                    .map_err(|e| format!("Failed reading symlink target in ZIP: {e}"))?;
+                let target = Path::new(target_str.trim());
+                if !is_safe_internal_symlink(&rel, target) {
+                    return Err(format!(
+                        "Rejected escaping symlink in ZIP: {} -> {}",
+                        rel.display(),
+                        target.display()
+                    ));
                 }
-                _ => return Err(format!("Rejected unsafe ZIP path: {}", rel.display())),
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("Failed creating parent dir {}: {e}", parent.display())
+                    })?;
+                }
+                let _ = fs::remove_file(&out_path);
+                std::os::unix::fs::symlink(target, &out_path)
+                    .map_err(|e| format!("Failed creating symlink {}: {e}", out_path.display()))?;
+                continue;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(format!("Rejected symlink entry in ZIP: {}", entry.name()));
             }
         }
 
-        let out_path = dest.join(&rel);
         if entry.is_dir() {
-            fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Failed creating extracted dir {}: {e}", out_path.display()))?;
+            fs::create_dir_all(&out_path).map_err(|e| {
+                format!("Failed creating extracted dir {}: {e}", out_path.display())
+            })?;
         } else {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed creating parent dir {}: {e}", parent.display()))?;
             }
+            #[cfg(unix)]
+            let unix_mode = entry.unix_mode();
             let mut out_file = fs::File::create(&out_path)
                 .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
             let remaining = max_total_bytes.saturating_sub(total_written);
@@ -870,10 +1412,172 @@ fn extract_zip_safe_with_limits(
                     "Rejected ZIP archive exceeding extracted size limit ({max_total_bytes} bytes)"
                 ));
             }
+            #[cfg(unix)]
+            if let Some(mode) = unix_mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+            }
             total_written = total_written.saturating_add(copied);
         }
     }
 
+    Ok(())
+}
+
+/// Safely extracts a `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`, or `.tar.zst` archive into `dest`.
+pub fn extract_tar_safe(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    extract_tar_safe_with_limits(archive_path, dest, MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_BYTES)
+}
+
+fn extract_tar_safe_with_limits(
+    archive_path: &Path,
+    dest: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let lower = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let file = fs::File::open(archive_path)
+        .map_err(|e| format!("Failed opening archive {}: {e}", archive_path.display()))?;
+
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let dec = flate2::read::GzDecoder::new(file);
+        extract_tar_reader_safe(dec, dest, max_entries, max_total_bytes)
+    } else if lower.ends_with(".tar.xz") {
+        let mut reader = std::io::BufReader::new(file);
+        let mut decompressed = Vec::new();
+        lzma_rs::xz_decompress(&mut reader, &mut decompressed)
+            .map_err(|e| format!("Failed decompressing XZ archive: {e}"))?;
+        extract_tar_reader_safe(
+            std::io::Cursor::new(decompressed),
+            dest,
+            max_entries,
+            max_total_bytes,
+        )
+    } else if lower.ends_with(".tar.zst") {
+        let dec = ruzstd::StreamingDecoder::new(file)
+            .map_err(|e| format!("Failed opening Zstd archive: {e}"))?;
+        extract_tar_reader_safe(dec, dest, max_entries, max_total_bytes)
+    } else {
+        extract_tar_reader_safe(file, dest, max_entries, max_total_bytes)
+    }
+}
+
+fn extract_tar_reader_safe<R: Read>(
+    reader: R,
+    dest: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| format!("Failed creating extract dir: {e}"))?;
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Failed reading TAR archive entries: {e}"))?;
+
+    let mut count = 0usize;
+    let mut total_written = 0u64;
+    for entry_res in entries {
+        count += 1;
+        if count > max_entries {
+            return Err(format!(
+                "Rejected TAR archive with more than {max_entries} entries"
+            ));
+        }
+        let entry = entry_res.map_err(|e| format!("Failed reading TAR entry: {e}"))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("Invalid TAR entry path: {e}"))?
+            .to_path_buf();
+        let entry_type = entry.header().entry_type();
+
+        // Normalize leading `./` commonly emitted by `tar -czf foo.tar.gz .`
+        let rel: PathBuf = raw_path
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        validate_safe_relative_path(&rel)?;
+
+        let out_path = dest.join(&rel);
+        match entry_type {
+            tar::EntryType::Directory => {
+                fs::create_dir_all(&out_path).map_err(|e| {
+                    format!("Failed creating extracted dir {}: {e}", out_path.display())
+                })?;
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("Failed creating parent dir {}: {e}", parent.display())
+                    })?;
+                }
+                #[cfg(unix)]
+                let unix_mode = entry.header().mode().ok();
+                let mut out_file = fs::File::create(&out_path)
+                    .map_err(|e| format!("Failed creating {}: {e}", out_path.display()))?;
+                let remaining = max_total_bytes.saturating_sub(total_written);
+                let copied =
+                    std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out_file)
+                        .map_err(|e| format!("Failed extracting {}: {e}", out_path.display()))?;
+                if copied > remaining {
+                    drop(out_file);
+                    let _ = fs::remove_file(&out_path);
+                    return Err(format!(
+                        "Rejected TAR archive exceeding extracted size limit ({max_total_bytes} bytes)"
+                    ));
+                }
+                #[cfg(unix)]
+                if let Some(mode) = unix_mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+                }
+                total_written = total_written.saturating_add(copied);
+            }
+            tar::EntryType::Symlink => {
+                let target = entry
+                    .link_name()
+                    .map_err(|e| format!("Failed reading TAR symlink target: {e}"))?
+                    .ok_or_else(|| "TAR symlink missing target".to_string())?
+                    .to_path_buf();
+                if !is_safe_internal_symlink(&rel, &target) {
+                    return Err(format!(
+                        "Rejected escaping symlink in TAR: {} -> {}",
+                        rel.display(),
+                        target.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    if let Some(parent) = out_path.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("Failed creating parent dir {}: {e}", parent.display())
+                        })?;
+                    }
+                    let _ = fs::remove_file(&out_path);
+                    std::os::unix::fs::symlink(&target, &out_path).map_err(|e| {
+                        format!("Failed creating symlink {}: {e}", out_path.display())
+                    })?;
+                }
+            }
+            tar::EntryType::XHeader
+            | tar::EntryType::XGlobalHeader
+            | tar::EntryType::GNULongName
+            | tar::EntryType::GNULongLink => {}
+            _ => {
+                return Err(format!(
+                    "Rejected unsupported TAR entry type ({entry_type:?}): {}",
+                    rel.display()
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -896,22 +1600,35 @@ fn move_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
     for entry in fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("Dir entry error: {e}"))?;
         let target = dst.join(entry.file_name());
-        fs::rename(entry.path(), &target)
-            .map_err(|e| format!("Failed moving {} -> {}: {e}", entry.path().display(), target.display()))?;
+        fs::rename(entry.path(), &target).map_err(|e| {
+            format!(
+                "Failed moving {} -> {}: {e}",
+                entry.path().display(),
+                target.display()
+            )
+        })?;
     }
     Ok(())
 }
 
 /// Atomically swaps `payload_dir` into `target_dir`, rolling back if activation fails.
-pub fn atomic_swap_dir(payload_dir: &Path, target_dir: &Path, app_name: &str) -> Result<(), String> {
+pub fn atomic_swap_dir(
+    payload_dir: &Path,
+    target_dir: &Path,
+    app_name: &str,
+) -> Result<(), String> {
     if let Some(parent) = target_dir.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating apps dir {}: {e}", parent.display()))?;
     }
 
     if !target_dir.exists() {
-        return fs::rename(payload_dir, target_dir)
-            .map_err(|e| format!("Failed placing {app_name} into {}: {e}", target_dir.display()));
+        return fs::rename(payload_dir, target_dir).map_err(|e| {
+            format!(
+                "Failed placing {app_name} into {}: {e}",
+                target_dir.display()
+            )
+        });
     }
 
     let backup = old_dir_path(target_dir);
@@ -925,7 +1642,9 @@ pub fn atomic_swap_dir(payload_dir: &Path, target_dir: &Path, app_name: &str) ->
                 "{app_name} appears to be running. Please close it before updating."
             ));
         }
-        return Err(format!("Failed preparing update swap for {app_name}: {err}"));
+        return Err(format!(
+            "Failed preparing update swap for {app_name}: {err}"
+        ));
     }
 
     match fs::rename(payload_dir, target_dir) {
@@ -940,13 +1659,20 @@ pub fn atomic_swap_dir(payload_dir: &Path, target_dir: &Path, app_name: &str) ->
     }
 }
 
-/// Locates the main `.exe` relative to `root`, matching `preferred` or falling back to largest shallowest `.exe`.
+/// Locates the main executable (or `.app` bundle on macOS / `.AppImage` on Linux) relative to `root`.
 pub fn find_main_executable(root: &Path, preferred: Option<&str>) -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = find_app_bundle_rel(root, preferred) {
+            return Ok(bundle);
+        }
+    }
+
     let mut exes: Vec<(usize, u64, PathBuf)> = Vec::new();
     collect_exes(root, root, 0, &mut exes);
 
     if exes.is_empty() {
-        return Err(format!("No .exe found inside {}", root.display()));
+        return Err(format!("No executable found inside {}", root.display()));
     }
 
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
@@ -970,6 +1696,34 @@ pub fn find_main_executable(root: &Path, preferred: Option<&str>) -> Result<Path
     Ok(exes.remove(0).2)
 }
 
+#[cfg(target_os = "macos")]
+fn find_app_bundle_rel(root: &Path, preferred: Option<&str>) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut bundles = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            && let Ok(rel) = p.strip_prefix(root)
+        {
+            bundles.push(rel.to_path_buf());
+        }
+    }
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = bundles.iter().find(|b| {
+            b.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(pref))
+        })
+    {
+        return Some(found.clone());
+    }
+    bundles.sort();
+    bundles.into_iter().next()
+}
+
 fn collect_exes(root: &Path, cur: &Path, depth: usize, out: &mut Vec<(usize, u64, PathBuf)>) {
     if depth > super::storage::MAX_WALK_DEPTH {
         return;
@@ -988,14 +1742,47 @@ fn collect_exes(root: &Path, cur: &Path, depth: usize, out: &mut Vec<(usize, u64
         if meta.is_dir() {
             collect_exes(root, &path, depth + 1, out);
         } else if meta.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            && is_candidate_executable(&path, &meta)
             && let Ok(rel) = path.strip_prefix(root)
         {
             out.push((depth, meta.len(), rel.to_path_buf()));
         }
+    }
+}
+
+fn is_candidate_executable(path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name.ends_with(".so") || name.contains(".so.") || name.ends_with(".dylib") {
+            return false;
+        }
+        if name.ends_with(".appimage") {
+            return true;
+        }
+        if (meta.permissions().mode() & 0o111) != 0 {
+            return true;
+        }
+        // Fallback: inspect ELF magic on Linux so unpacked binaries missing +x still match.
+        if let Ok(mut f) = fs::File::open(path) {
+            let mut magic = [0u8; 4];
+            if f.read_exact(&mut magic).is_ok() {
+                return magic == [0x7F, b'E', b'L', b'F'];
+            }
+        }
+        false
     }
 }
 
@@ -1024,8 +1811,10 @@ mod tests {
                 executable: Some(exe.into()),
                 install_kind: InstallKind::Auto,
                 silent_args: None,
+                platforms: BTreeMap::new(),
             },
             user_added: false,
+            from_personal_sync: false,
         }
     }
 
@@ -1075,7 +1864,8 @@ mod tests {
             checksum_asset: None,
             detected_kind: InstallKind::PortableExe,
             total_downloads: 0,
-            windows_assets: Vec::new(),
+            platform_assets: Vec::new(),
+            detected_oses: Vec::new(),
             etag: None,
             checked_at_unix: 0,
         };
@@ -1153,7 +1943,8 @@ mod tests {
             checksum_asset: None,
             detected_kind: InstallKind::PortableZip,
             total_downloads: 0,
-            windows_assets: Vec::new(),
+            platform_assets: Vec::new(),
+            detected_oses: Vec::new(),
             etag: None,
             checked_at_unix: 0,
         };
@@ -1171,7 +1962,10 @@ mod tests {
         )
         .unwrap();
         assert!(installed.executable_path.ends_with("RENotepad.exe"));
-        assert_eq!(fs::read(&installed.executable_path).unwrap(), b"notepad-exe");
+        assert_eq!(
+            fs::read(&installed.executable_path).unwrap(),
+            b"notepad-exe"
+        );
 
         // Zip-Slip check
         let evil_zip = tmp.path().join("evil.zip");
@@ -1214,7 +2008,8 @@ mod tests {
             checksum_asset: None,
             detected_kind: InstallKind::PortableExe,
             total_downloads: 0,
-            windows_assets: Vec::new(),
+            platform_assets: Vec::new(),
+            detected_oses: Vec::new(),
             etag: None,
             checked_at_unix: 0,
         };
@@ -1468,7 +2263,7 @@ mod tests {
         let bomb_zip = tmp.path().join("bomb.zip");
         make_zip(&bomb_zip, &[("big.bin", &[b'A'; 64])]);
         let bomb_out = tmp.path().join("bomb_out");
-        assert!(extract_zip_safe_with_limits(&bomb_zip, &bomb_out, 10, 32).is_err());
+        assert!(extract_zip_safe_with_limits(&bomb_zip, &bomb_out, 10, 32, false).is_err());
         assert!(!bomb_out.join("big.bin").exists());
 
         // Entry count limit rejects archives with too many entries.
@@ -1478,7 +2273,8 @@ mod tests {
             &[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")],
         );
         assert!(
-            extract_zip_safe_with_limits(&many_zip, &tmp.path().join("many_out"), 2, 1024).is_err()
+            extract_zip_safe_with_limits(&many_zip, &tmp.path().join("many_out"), 2, 1024, false)
+                .is_err()
         );
 
         // Symlink entry is rejected.
@@ -1691,7 +2487,8 @@ mod tests {
             checksum_asset: None,
             detected_kind: InstallKind::PortableExe,
             total_downloads: 0,
-            windows_assets: Vec::new(),
+            platform_assets: Vec::new(),
+            detected_oses: Vec::new(),
             etag: None,
             checked_at_unix: 0,
         };
@@ -1754,5 +2551,69 @@ mod tests {
         assert_eq!(fs::read(&inst_zip.executable_path).unwrap(), b"zip-bin");
         uninstall_app(&zip_app.name, &inst_zip, |_| {}).unwrap();
         assert!(!inst_zip.install_dir.exists());
+    }
+
+    #[test]
+    fn tar_gz_extraction_and_symlink_safety() {
+        let tmp = TempDir::new().unwrap();
+        let tar_gz = tmp.path().join("sample.tar.gz");
+        {
+            let file = fs::File::create(&tar_gz).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let payload = b"hello-tar";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "app/bin/tool", &payload[..])
+                .unwrap();
+            let enc = builder.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        let out = tmp.path().join("out");
+        extract_tar_safe(&tar_gz, &out).unwrap();
+        assert_eq!(fs::read(out.join("app/bin/tool")).unwrap(), b"hello-tar");
+
+        // Relative symlink containment check.
+        assert!(is_safe_internal_symlink(
+            Path::new("Shelf.app/Contents/Frameworks/Foo.framework/Foo"),
+            Path::new("Versions/Current/Foo")
+        ));
+        assert!(!is_safe_internal_symlink(
+            Path::new("Shelf.app/Contents/evil"),
+            Path::new("../../../../etc/passwd")
+        ));
+        assert!(!is_safe_internal_symlink(
+            Path::new("Shelf.app/Contents/abs"),
+            Path::new("/etc/passwd")
+        ));
+
+        // Tar-Slip rejection test (craft raw GNU header with `../escape.txt` since tar::Builder blocks it).
+        let evil_tar = tmp.path().join("evil.tar");
+        {
+            let mut raw = [0u8; 1024];
+            let path_bytes = b"../escape.txt";
+            raw[..path_bytes.len()].copy_from_slice(path_bytes);
+            raw[100..108].copy_from_slice(b"0000644\0");
+            raw[108..116].copy_from_slice(b"0000000\0");
+            raw[116..124].copy_from_slice(b"0000000\0");
+            raw[124..136].copy_from_slice(b"00000000003\0");
+            raw[136..148].copy_from_slice(b"00000000000\0");
+            raw[148..156].copy_from_slice(b"        ");
+            raw[156] = b'0';
+            raw[257..263].copy_from_slice(b"ustar ");
+            raw[263..265].copy_from_slice(b" \0");
+            let cksum: u32 = raw[..512].iter().map(|&b| b as u32).sum();
+            let cksum_str = format!("{cksum:06o}\0 ");
+            raw[148..156].copy_from_slice(cksum_str.as_bytes());
+            raw[512..515].copy_from_slice(b"bad");
+            let mut buf = Vec::with_capacity(2048);
+            buf.extend_from_slice(&raw);
+            buf.extend_from_slice(&[0u8; 1024]);
+            fs::write(&evil_tar, buf).unwrap();
+        }
+        assert!(extract_tar_safe(&evil_tar, &tmp.path().join("evil_out")).is_err());
     }
 }

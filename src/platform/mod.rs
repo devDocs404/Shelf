@@ -1,11 +1,41 @@
 pub mod notifications;
 pub use notifications::send_desktop_notification;
 
-#[cfg(windows)]
-pub mod windows;
+use std::path::PathBuf;
+
+/// Normalized OS uninstall registration entry (populated on Windows from Registry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallEntry {
+    pub key_name: String,
+    pub display_name: String,
+    pub install_location: Option<PathBuf>,
+    pub display_icon: Option<PathBuf>,
+    pub uninstall_string: Option<String>,
+    pub quiet_uninstall_string: Option<String>,
+}
 
 #[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
 pub use windows::*;
+
+#[cfg(unix)]
+mod unix;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+mod fallback;
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub use fallback::*;
 
 /// Validates that `url` is a clean `http://` or `https://` URL safe to pass to the OS handler.
 pub fn validate_http_url(url: &str) -> Result<&str, String> {
@@ -34,90 +64,6 @@ pub fn validate_http_url(url: &str) -> Result<&str, String> {
     }
     Ok(trimmed)
 }
-
-#[cfg(not(windows))]
-mod stub {
-    use std::{collections::BTreeMap, path::Path, path::PathBuf};
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct UninstallEntry {
-        pub key_name: String,
-        pub display_name: String,
-        pub install_location: Option<PathBuf>,
-        pub display_icon: Option<PathBuf>,
-        pub uninstall_string: Option<String>,
-        pub quiet_uninstall_string: Option<String>,
-    }
-
-    pub struct SingleInstanceGuard;
-
-    pub fn acquire_single_instance() -> Result<Option<SingleInstanceGuard>, String> {
-        Ok(Some(SingleInstanceGuard))
-    }
-
-    pub fn wait_for_process_exit(_pid: u32, _timeout: std::time::Duration) {}
-
-    pub fn apply_dark_window_chrome(
-        _window: &gpui::Window,
-        _light: bool,
-        _bg: u32,
-        _text: u32,
-        _border: u32,
-    ) {
-    }
-
-    pub fn toggle_window_maximize(_window: &gpui::Window) {}
-
-    pub fn protect_secret(plaintext: &str) -> Result<Vec<u8>, String> {
-        Ok(plaintext.as_bytes().to_vec())
-    }
-
-    pub fn unprotect_secret(blob: &[u8]) -> Result<String, String> {
-        String::from_utf8(blob.to_vec()).map_err(|_| "Invalid UTF-8".into())
-    }
-
-    pub fn start_menu_shelf_dir() -> Option<PathBuf> {
-        None
-    }
-
-    pub fn desktop_dir() -> Option<PathBuf> {
-        None
-    }
-
-    pub fn create_shortcut(
-        _target_exe: &Path,
-        _shortcut_path: &Path,
-        _description: &str,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub fn remove_shortcut(_shortcut_path: &Path) {}
-
-    pub fn snapshot_uninstall_registry() -> BTreeMap<String, UninstallEntry> {
-        BTreeMap::new()
-    }
-
-    pub fn launch_executable(_exe_path: &Path, _work_dir: &Path) -> Result<u32, String> {
-        Err("Launching Windows executables is only supported on Windows".into())
-    }
-
-    pub fn open_folder_in_explorer(_path: &Path) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub fn open_url(url: &str) -> Result<(), String> {
-        super::validate_http_url(url)?;
-        Ok(())
-    }
-
-    pub fn run_silent_command(_cmd: &str) -> Result<(), String> {
-        Err("Windows command execution is only supported on Windows".into())
-    }
-}
-
-#[cfg(not(windows))]
-pub use stub::*;
 
 /// Splits a Windows command line (such as a Registry `UninstallString`) into `(executable, args)`.
 /// Handles quoted executables, unquoted paths with spaces ending in `.exe`/`.msi`/`.cmd`/`.bat`,

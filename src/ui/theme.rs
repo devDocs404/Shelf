@@ -1,6 +1,6 @@
 use gpui::{
-    AssetSource, BoxShadow, Hsla, Result, Rgba, SharedString, Styled, Svg, point, px, rgb, rgba,
-    svg,
+    AssetSource, BoxShadow, Div, Hsla, InteractiveElement as _, Result, Rgba, SharedString,
+    Stateful, Styled, Svg, point, px, rgb, rgba, svg,
 };
 use gpui_component::Theme;
 use shelf::core::model::ThemeMode;
@@ -9,78 +9,102 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesignPalette {
+    /// Window background. Everything else sits on top of it.
+    pub page: u32,
+    /// Raised surface: cards, dialogs, menus, and inputs.
     pub canvas: u32,
     pub surface_soft: u32,
     pub surface_strong: u32,
+    /// Selected segment or nav item; always lighter than the track it sits in.
+    pub selected: u32,
     pub hairline: u32,
     pub hairline_soft: u32,
     pub border_strong: u32,
     pub ink: u32,
     pub body: u32,
     pub muted: u32,
-    pub muted_soft: u32,
     pub primary: u32,
     pub primary_active: u32,
     pub primary_disabled: u32,
     pub on_primary: u32,
     pub ink_btn_bg: u32,
-    pub ink_btn_hover: u32,
     pub ink_btn_text: u32,
     pub error: u32,
     pub error_hover: u32,
+    pub on_error: u32,
     pub success: u32,
+    /// Amber text and dots that mean "an update is waiting".
+    pub update: u32,
     pub star: u32,
 }
 
-/// Exact `DESIGN.md` light palette — pure white canvas, deep ink, and Rausch accent.
+/// Light palette from `DESIGN.md`: shelf green, amber updates, white cards on a soft page.
 pub const LIGHT_PALETTE: DesignPalette = DesignPalette {
+    page: 0xF3F5F3,
     canvas: 0xFFFFFF,
-    surface_soft: 0xF7F7F7,
-    surface_strong: 0xF2F2F2,
-    hairline: 0xDDDDDD,
-    hairline_soft: 0xEBEBEB,
-    border_strong: 0xC1C1C1,
-    ink: 0x222222,
-    body: 0x3F3F3F,
-    muted: 0x6A6A6A,
-    muted_soft: 0x929292,
-    primary: 0xFF385C,
-    primary_active: 0xE00B41,
-    primary_disabled: 0xFFD1DA,
+    surface_soft: 0xEEF1EE,
+    surface_strong: 0xE2E7E3,
+    selected: 0xFFFFFF,
+    hairline: 0xD3D9D4,
+    hairline_soft: 0xE3E7E4,
+    border_strong: 0xAEB7B0,
+    ink: 0x161A18,
+    body: 0x38403B,
+    muted: 0x5D6660,
+    primary: 0x157A49,
+    primary_active: 0x0F6039,
+    primary_disabled: 0xA9CDB9,
     on_primary: 0xFFFFFF,
-    ink_btn_bg: 0x222222,
-    ink_btn_hover: 0x3F3F3F,
+    ink_btn_bg: 0x161A18,
     ink_btn_text: 0xFFFFFF,
     error: 0xC13515,
-    error_hover: 0xB32505,
-    success: 0x1F7A4C,
-    star: 0x222222,
+    error_hover: 0xA32A0E,
+    on_error: 0xFFFFFF,
+    success: 0x157A49,
+    update: 0x8F5600,
+    star: 0x161A18,
 };
 
-/// Neutral dark companion palette paired with Rausch accent.
+/// Dark companion: each layer gets lighter as it gets closer to you.
 pub const DARK_PALETTE: DesignPalette = DesignPalette {
-    canvas: 0x111111,
-    surface_soft: 0x1B1B1B,
-    surface_strong: 0x262626,
-    hairline: 0x323232,
-    hairline_soft: 0x242424,
-    border_strong: 0x4A4A4A,
-    ink: 0xF5F5F5,
-    body: 0xD4D4D4,
-    muted: 0x9A9A9A,
-    muted_soft: 0x707070,
-    primary: 0xFF385C,
-    primary_active: 0xE00B41,
-    primary_disabled: 0x5C2230,
-    on_primary: 0xFFFFFF,
-    ink_btn_bg: 0xF5F5F5,
-    ink_btn_hover: 0xE0E0E0,
-    ink_btn_text: 0x111111,
-    error: 0xEF4444,
-    error_hover: 0xF87171,
-    success: 0x4CC38A,
-    star: 0xF5F5F5,
+    page: 0x0D100F,
+    canvas: 0x1A1F1D,
+    surface_soft: 0x232A27,
+    surface_strong: 0x303834,
+    selected: 0x3A443F,
+    hairline: 0x37403B,
+    hairline_soft: 0x272E2B,
+    border_strong: 0x56615B,
+    ink: 0xF2F5F3,
+    body: 0xD0D7D3,
+    muted: 0x9CA6A0,
+    primary: 0x45C98A,
+    primary_active: 0x6BDAA4,
+    primary_disabled: 0x24503B,
+    on_primary: 0x07180F,
+    ink_btn_bg: 0xF2F5F3,
+    ink_btn_text: 0x0D100F,
+    error: 0xF26D5B,
+    error_hover: 0xF78E80,
+    on_error: 0x240703,
+    success: 0x45C98A,
+    update: 0xF5B642,
+    star: 0xF2F5F3,
 };
+
+/// Filled "Update" controls look the same in both themes.
+pub const UPDATE_FILL: u32 = 0xF2A922;
+pub const UPDATE_FILL_HOVER: u32 = 0xFFBE45;
+pub const ON_UPDATE: u32 = 0x1B1300;
+
+/// The Shelf logo looks the same in both themes. Its red is for the logo only.
+pub const LOGO_TILE: u32 = 0x1C2220;
+pub const LOGO_EDGE: u32 = 0x3A443F;
+pub const LOGO_RED: u32 = 0xEF4A36;
+
+/// Outline and plank colors, used by the featured shelf. The cream is also in the logo.
+pub const ART_INK: u32 = 0x141414;
+pub const ART_CREAM: u32 = 0xF4EFE3;
 
 pub const WIN_CLOSE_HOVER: u32 = 0xE81123;
 pub const WIN_CLOSE_ACTIVE: u32 = 0xC50F1F;
@@ -102,13 +126,18 @@ pub const PRIMARY_DISABLED: ColorToken = ColorToken(9);
 pub const ON_PRIMARY: ColorToken = ColorToken(10);
 
 pub const INK_BTN_BG: ColorToken = ColorToken(11);
-pub const INK_BTN_HOVER: ColorToken = ColorToken(12);
 pub const INK_BTN_TEXT: ColorToken = ColorToken(13);
 
 pub const ACCENT_STAR: ColorToken = ColorToken(14);
 pub const SEMANTIC_POSITIVE: ColorToken = ColorToken(15);
 pub const SEMANTIC_NEGATIVE: ColorToken = ColorToken(16);
 pub const SEMANTIC_NEGATIVE_HOVER: ColorToken = ColorToken(17);
+pub const ON_NEGATIVE: ColorToken = ColorToken(18);
+
+pub const BG_PAGE: ColorToken = ColorToken(19);
+pub const BG_SELECTED: ColorToken = ColorToken(20);
+pub const UPDATE: ColorToken = ColorToken(21);
+pub const BORDER_STRONG: ColorToken = ColorToken(22);
 
 pub const RADIUS_SM: f32 = 8.0;
 pub const RADIUS_MD: f32 = 14.0;
@@ -119,6 +148,51 @@ pub const FONT_UI: &str = suite_tokens::font::SANS;
 pub const FONT_MONO: &str = suite_tokens::font::MONO;
 
 static LIGHT_MODE: AtomicBool = AtomicBool::new(true);
+/// True after Tab is pressed, false again after any mouse press.
+static KEYBOARD_NAV: AtomicBool = AtomicBool::new(false);
+static BEHIND_DIALOG: AtomicBool = AtomicBool::new(false);
+
+/// Shortens text to `lines` lines with an ellipsis.
+///
+/// Only for text that fills its column: a box sized by its own text would shrink to nothing.
+/// Use this instead of GPUI's `truncate`: that one turns wrapping off, and GPUI 0.2 then keeps
+/// its first unshortened layout, which cuts the text mid-letter with no ellipsis.
+pub trait ClipLines: Styled + Sized {
+    fn clip_lines(self, lines: usize) -> Self {
+        self.text_ellipsis().line_clamp(lines)
+    }
+}
+
+impl<T: Styled> ClipLines for T {}
+
+/// Returns whether the value changed, so the caller knows to repaint.
+pub fn set_keyboard_nav(on: bool) -> bool {
+    KEYBOARD_NAV.swap(on, Ordering::Relaxed) != on
+}
+
+/// While true, controls being built sit behind a dialog and stay out of the Tab order.
+pub fn set_behind_dialog(behind: bool) {
+    BEHIND_DIALOG.store(behind, Ordering::Relaxed);
+}
+
+/// Makes a control reachable with Tab and outlines it only while the keyboard is in use.
+pub trait KeyboardFocus: Sized {
+    fn keyboard_focus(self, ring: ColorToken) -> Self;
+}
+
+impl KeyboardFocus for Stateful<Div> {
+    fn keyboard_focus(self, ring: ColorToken) -> Self {
+        if BEHIND_DIALOG.load(Ordering::Relaxed) {
+            return self;
+        }
+        let el = self.tab_index(0);
+        if KEYBOARD_NAV.load(Ordering::Relaxed) {
+            el.focus(|s| s.border_color(c(ring)))
+        } else {
+            el
+        }
+    }
+}
 
 pub fn is_light() -> bool {
     LIGHT_MODE.load(Ordering::Relaxed)
@@ -147,9 +221,44 @@ pub fn detect_system_light_theme() -> bool {
     if rc == 0 { data != 0 } else { true }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn detect_system_light_theme() -> bool {
+    std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .map(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            !stdout.trim().eq_ignore_ascii_case("dark")
+        })
+        .unwrap_or(true)
+}
+
+#[cfg(target_os = "linux")]
+pub fn detect_system_light_theme() -> bool {
+    if let Ok(theme) = std::env::var("GTK_THEME") {
+        if theme.to_ascii_lowercase().contains("dark") {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn detect_system_light_theme() -> bool {
     true
+}
+
+/// Syncs `LIGHT_MODE` from GPUI's live native window appearance when `mode == ThemeMode::System`.
+pub fn sync_system_appearance(window: &gpui::Window, mode: ThemeMode) -> bool {
+    let next_light = match mode {
+        ThemeMode::Light => true,
+        ThemeMode::Dark => false,
+        ThemeMode::System => matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+        ),
+    };
+    LIGHT_MODE.swap(next_light, Ordering::Relaxed) != next_light
 }
 
 /// Applies the selected `ThemeMode`; returns `true` if the resolved light/dark state changed.
@@ -178,18 +287,21 @@ fn token_hex(tok: ColorToken, p: &DesignPalette) -> u32 {
         3 => p.ink,
         4 => p.body,
         5 => p.muted,
-        6 => p.muted_soft,
         7 => p.primary,
         8 => p.primary_active,
         9 => p.primary_disabled,
         10 => p.on_primary,
         11 => p.ink_btn_bg,
-        12 => p.ink_btn_hover,
         13 => p.ink_btn_text,
         14 => p.star,
         15 => p.success,
         16 => p.error,
         17 => p.error_hover,
+        18 => p.on_error,
+        19 => p.page,
+        20 => p.selected,
+        21 => p.update,
+        22 => p.border_strong,
         _ => p.ink,
     }
 }
@@ -203,6 +315,11 @@ pub fn c_alpha(tok: ColorToken, alpha: f32) -> Rgba {
     let mut r = c(tok);
     r.a = alpha.clamp(0.0, 1.0);
     r
+}
+
+/// A fixed colour with transparency, for surfaces that look the same in both themes.
+pub fn c_alpha_hex(hex: u32, alpha: f32) -> Rgba {
+    with_alpha(rgb(hex), alpha)
 }
 
 pub fn hairline_default() -> Rgba {
@@ -297,6 +414,24 @@ pub fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
     color
 }
 
+fn relative_luminance(color: Rgba) -> f32 {
+    let channel = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+}
+
+/// Whether near-black text reads better than white on an app's own accent color.
+pub fn prefers_dark_text(background: Rgba) -> bool {
+    let lum = relative_luminance(background);
+    let ink = relative_luminance(rgb(ART_INK));
+    (lum + 0.05) / (ink + 0.05) > 1.05 / (lum + 0.05)
+}
+
 /// Unified 1.5-stroke line icon rendered in the active text role color.
 pub fn svg_icon(name: &'static str, size_px: f32, color: Rgba) -> Svg {
     svg()
@@ -328,11 +463,11 @@ pub fn configure_gpui_theme(cx: &mut gpui::App, mode: ThemeMode) {
     theme.colors.border = Hsla::from(rgb(p.hairline));
     theme.colors.input = Hsla::from(rgb(p.canvas));
     theme.colors.caret = Hsla::from(rgb(p.ink));
-    theme.colors.selection = Hsla::from(rgba(0xFF385C24));
+    theme.colors.selection = Hsla::from(rgba(0x2FA36B40));
     theme.colors.secondary = Hsla::from(rgb(p.surface_soft));
     theme.colors.secondary_hover = Hsla::from(rgb(p.surface_strong));
     theme.colors.secondary_foreground = Hsla::from(rgb(p.ink));
-    theme.colors.title_bar = Hsla::from(rgb(p.canvas));
+    theme.colors.title_bar = Hsla::from(rgb(p.page));
     theme.colors.title_bar_border = Hsla::from(rgb(p.hairline_soft));
     theme.colors.popover = Hsla::from(rgb(p.canvas));
     theme.colors.popover_foreground = Hsla::from(rgb(p.ink));
@@ -371,9 +506,6 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         .unwrap_or(path);
 
     Some(match normalized {
-        "shelf-logo" => outline!(
-            r#"<rect x="4" y="5" width="7" height="6" rx="1.5"/><rect x="13" y="3" width="7" height="6" rx="1.5"/><path d="M15.5 6.5 16.5 5.5 17.5 6.5"/><line x1="3" y1="13" x2="21" y2="13"/><rect x="4.5" y="15.5" width="4" height="3.5" rx="0.8"/><rect x="10" y="15.5" width="4" height="3.5" rx="0.8"/><rect x="15.5" y="15.5" width="4" height="3.5" rx="0.8"/><line x1="3" y1="21" x2="21" y2="21"/>"#
-        ),
         "search" => outline!(r#"<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>"#),
         "refresh" => outline!(
             r#"<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>"#
@@ -449,6 +581,8 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
             outline!(r#"<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>"#)
         }
         "chevron-right" => outline!(r#"<polyline points="9 18 15 12 9 6"/>"#),
+        "chevron-left" => outline!(r#"<polyline points="15 18 9 12 15 6"/>"#),
+        "check" => outline!(r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#),
         "chevron-down" => outline!(r#"<polyline points="6 9 12 15 18 9"/>"#),
         "shield" => outline!(r#"<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>"#),
         "edit" => outline!(
@@ -469,9 +603,7 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "keyboard" => outline!(
             r#"<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.001M10 8h.001M14 8h.001M18 8h.001M8 12h.001M12 12h.001M16 12h.001M7 16h10"/>"#
         ),
-        "check-circle" => outline!(
-            r#"<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>"#
-        ),
+        "check-circle" => outline!(r#"<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>"#),
         "compass" => outline!(
             r#"<circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>"#
         ),
@@ -489,25 +621,41 @@ pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DARK_PALETTE, LIGHT_PALETTE, apply_theme_mode, is_light};
+    use super::{
+        DARK_PALETTE, DesignPalette, LIGHT_PALETTE, ON_UPDATE, UPDATE_FILL, apply_theme_mode,
+        is_light, parse_hex_rgb, prefers_dark_text, relative_luminance,
+    };
+    use gpui::rgb;
     use shelf::core::model::ThemeMode;
 
+    fn contrast(a: u32, b: u32) -> f32 {
+        let (a, b) = (relative_luminance(rgb(a)), relative_luminance(rgb(b)));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     #[test]
-    fn design_md_light_palette_matches_exact_hex_tokens() {
-        assert_eq!(LIGHT_PALETTE.canvas, 0xFFFFFF);
-        assert_eq!(LIGHT_PALETTE.surface_soft, 0xF7F7F7);
-        assert_eq!(LIGHT_PALETTE.surface_strong, 0xF2F2F2);
-        assert_eq!(LIGHT_PALETTE.ink, 0x222222);
-        assert_eq!(LIGHT_PALETTE.body, 0x3F3F3F);
-        assert_eq!(LIGHT_PALETTE.muted, 0x6A6A6A);
-        assert_eq!(LIGHT_PALETTE.primary, 0xFF385C);
-        assert_eq!(LIGHT_PALETTE.primary_active, 0xE00B41);
-        assert_eq!(LIGHT_PALETTE.primary_disabled, 0xFFD1DA);
-        assert_eq!(LIGHT_PALETTE.hairline, 0xDDDDDD);
-        assert_eq!(LIGHT_PALETTE.hairline_soft, 0xEBEBEB);
-        assert_eq!(LIGHT_PALETTE.error, 0xC13515);
-        assert_eq!(LIGHT_PALETTE.star, 0x222222);
-        assert_eq!(DARK_PALETTE.primary, 0xFF385C);
+    fn palettes_keep_text_readable_on_every_surface() {
+        let check = |p: DesignPalette| {
+            for bg in [p.page, p.canvas, p.surface_soft] {
+                assert!(contrast(p.ink, bg) >= 7.0);
+                assert!(contrast(p.body, bg) >= 7.0);
+                for fg in [p.muted, p.primary, p.update, p.error] {
+                    assert!(contrast(fg, bg) >= 4.5, "{fg:06X} on {bg:06X}");
+                }
+            }
+            assert!(contrast(p.on_primary, p.primary) >= 4.5);
+            assert!(contrast(p.on_error, p.error) >= 4.5);
+            assert!(contrast(p.ink_btn_text, p.ink_btn_bg) >= 7.0);
+        };
+        check(LIGHT_PALETTE);
+        check(DARK_PALETTE);
+        assert!(contrast(ON_UPDATE, UPDATE_FILL) >= 7.0);
+    }
+
+    #[test]
+    fn accent_text_color_follows_background_brightness() {
+        assert!(prefers_dark_text(parse_hex_rgb("#E89B12")));
+        assert!(!prefers_dark_text(parse_hex_rgb("#5D459B")));
     }
 
     #[test]

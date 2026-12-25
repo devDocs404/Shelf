@@ -1,9 +1,408 @@
 use super::model::{
-    AppSource, Catalog, CatalogApp, InstalledApp, RemovedApp, ShelfConfig, is_schema_catalog_id,
-    is_valid_hex_accent, validate_catalog, validate_catalog_app, validate_community_app,
-    validate_repo_slug,
+    AppSource, Catalog, CatalogApp, InstalledApp, RemovedApp, ShelfConfig, ShelfExportBundle,
+    ShelfManifest, TargetOs, is_schema_catalog_id, is_valid_hex_accent, normalize_repo_slug,
+    validate_catalog, validate_catalog_app, validate_community_app, validate_repo_slug,
 };
 use std::collections::{BTreeMap, HashSet};
+
+const MAX_PERSONAL_SHELF_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PERSONAL_SHELF_APPS: usize = 500;
+
+/// Normalized fetch descriptor for a user-attached personal GitHub `shelf.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedPersonalShelfUrl {
+    pub display_url: String,
+    pub raw_url: String,
+    pub api_fallback_url: Option<String>,
+    pub gist_api_url: Option<String>,
+    pub fallback_repo: Option<String>,
+}
+
+/// Validated personal `shelf.json` payload synced from GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalShelfSyncData {
+    pub apps: Vec<CatalogApp>,
+    pub etag: Option<String>,
+}
+
+/// Outcome of fetching the user's attached personal GitHub `shelf.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonalShelfFetchOutcome {
+    Updated(PersonalShelfSyncData),
+    NotModified,
+}
+
+fn is_safe_git_ref_or_path(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && !s.contains('\\')
+        && !s.starts_with('/')
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Normalizes a user-supplied GitHub repo, blob URL, raw URL, or Gist URL pointing to `shelf.json`.
+pub fn normalize_personal_shelf_url(input: &str) -> Result<NormalizedPersonalShelfUrl, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a GitHub repository or shelf.json URL".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL cannot contain whitespace or control characters".into());
+    }
+
+    // Bare `owner/repo` shorthand -> root `shelf.json`.
+    if !trimmed.contains("://") {
+        let slug = normalize_repo_slug(trimmed)?;
+        return Ok(NormalizedPersonalShelfUrl {
+            display_url: format!("https://github.com/{slug}/blob/HEAD/shelf.json"),
+            raw_url: format!("https://raw.githubusercontent.com/{slug}/HEAD/shelf.json"),
+            api_fallback_url: Some(format!(
+                "https://api.github.com/repos/{slug}/contents/shelf.json"
+            )),
+            gist_api_url: None,
+            fallback_repo: Some(slug),
+        });
+    }
+
+    let uri = super::github::validate_https_url(trimmed)?;
+    if !uri.port_u16().is_none_or(|p| p == 443) {
+        return Err("Only standard HTTPS port 443 URLs are allowed".into());
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| "URL is missing a host".to_string())?
+        .to_ascii_lowercase();
+    let path = uri.path().trim_matches('/');
+
+    match host.as_str() {
+        "github.com" => {
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.len() < 2 {
+                return Err("Use a GitHub repo or shelf.json blob URL".into());
+            }
+            let slug = normalize_repo_slug(&format!("{}/{}", parts[0], parts[1]))?;
+            if parts.len() == 2 {
+                return Ok(NormalizedPersonalShelfUrl {
+                    display_url: format!("https://github.com/{slug}/blob/HEAD/shelf.json"),
+                    raw_url: format!("https://raw.githubusercontent.com/{slug}/HEAD/shelf.json"),
+                    api_fallback_url: Some(format!(
+                        "https://api.github.com/repos/{slug}/contents/shelf.json"
+                    )),
+                    gist_api_url: None,
+                    fallback_repo: Some(slug),
+                });
+            }
+            if parts.len() >= 5 && (parts[2] == "blob" || parts[2] == "raw") {
+                let git_ref = parts[3];
+                let file_path = parts[4..].join("/");
+                if !is_safe_git_ref_or_path(git_ref) || !is_safe_git_ref_or_path(&file_path) {
+                    return Err("Invalid branch or file path in GitHub URL".into());
+                }
+                if !file_path.to_ascii_lowercase().ends_with(".json") {
+                    return Err("Personal Shelf URL must point to a .json file".into());
+                }
+                return Ok(NormalizedPersonalShelfUrl {
+                    display_url: trimmed.to_string(),
+                    raw_url: format!(
+                        "https://raw.githubusercontent.com/{slug}/{git_ref}/{file_path}"
+                    ),
+                    api_fallback_url: Some(format!(
+                        "https://api.github.com/repos/{slug}/contents/{file_path}?ref={git_ref}"
+                    )),
+                    gist_api_url: None,
+                    fallback_repo: Some(slug),
+                });
+            }
+            Err("Use https://github.com/owner/repo or a .../blob/<branch>/shelf.json URL".into())
+        }
+        "raw.githubusercontent.com" => {
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.len() < 4 {
+                return Err("Invalid raw.githubusercontent.com URL".into());
+            }
+            let slug = normalize_repo_slug(&format!("{}/{}", parts[0], parts[1]))?;
+            let git_ref = parts[2];
+            let file_path = parts[3..].join("/");
+            if !is_safe_git_ref_or_path(git_ref) || !is_safe_git_ref_or_path(&file_path) {
+                return Err("Invalid branch or file path in raw GitHub URL".into());
+            }
+            if !file_path.to_ascii_lowercase().ends_with(".json") {
+                return Err("Personal Shelf URL must point to a .json file".into());
+            }
+            Ok(NormalizedPersonalShelfUrl {
+                display_url: trimmed.to_string(),
+                raw_url: trimmed.to_string(),
+                api_fallback_url: Some(format!(
+                    "https://api.github.com/repos/{slug}/contents/{file_path}?ref={git_ref}"
+                )),
+                gist_api_url: None,
+                fallback_repo: Some(slug),
+            })
+        }
+        "gist.githubusercontent.com" => {
+            if !path.to_ascii_lowercase().ends_with(".json") {
+                return Err("Gist raw URL must point to a .json file".into());
+            }
+            Ok(NormalizedPersonalShelfUrl {
+                display_url: trimmed.to_string(),
+                raw_url: trimmed.to_string(),
+                api_fallback_url: None,
+                gist_api_url: None,
+                fallback_repo: None,
+            })
+        }
+        "gist.github.com" => {
+            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            let gist_id = match parts.as_slice() {
+                [_, id] | [id] => *id,
+                _ => return Err("Invalid GitHub Gist URL".into()),
+            };
+            if gist_id.is_empty() || !gist_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err("Invalid GitHub Gist ID".into());
+            }
+            Ok(NormalizedPersonalShelfUrl {
+                display_url: trimmed.to_string(),
+                raw_url: format!("https://api.github.com/gists/{gist_id}"),
+                api_fallback_url: None,
+                gist_api_url: Some(format!("https://api.github.com/gists/{gist_id}")),
+                fallback_repo: None,
+            })
+        }
+        _ => Err(
+            "Personal shelf.json must be hosted on GitHub (github.com, raw.githubusercontent.com, or gist.github.com)".into(),
+        ),
+    }
+}
+
+/// Checks recursively whether a parsed JSON document contains a non-empty `github_token` secret.
+fn json_contains_secret_token(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(tok) = map.get("github_token").and_then(|v| v.as_str())
+                && !tok.trim().is_empty()
+            {
+                return true;
+            }
+            map.values().any(json_contains_secret_token)
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(json_contains_secret_token),
+        _ => false,
+    }
+}
+
+/// Parses and validates a personal `shelf.json` document (multi-app bundle, catalog, array, or single manifest).
+pub fn parse_and_validate_personal_shelf(
+    raw: &str,
+    fallback_repo: Option<&str>,
+) -> Result<Vec<CatalogApp>, String> {
+    if raw.len() > MAX_PERSONAL_SHELF_BYTES {
+        return Err("Personal shelf.json exceeds the 2 MB size limit".into());
+    }
+    let parsed_val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid personal shelf.json: {e}"))?;
+    if json_contains_secret_token(&parsed_val) {
+        return Err(
+            "Rejected personal shelf.json: remove any embedded 'github_token' field before syncing"
+                .into(),
+        );
+    }
+
+    let mut apps: Vec<CatalogApp> =
+        if let Ok(bundle) = serde_json::from_value::<ShelfExportBundle>(parsed_val.clone()) {
+            bundle.apps
+        } else if let Ok(list) = serde_json::from_value::<Vec<CatalogApp>>(parsed_val.clone()) {
+            list
+        } else if let Ok(manifest) = serde_json::from_value::<ShelfManifest>(parsed_val) {
+            let slug = fallback_repo.ok_or_else(|| {
+                "Single-app shelf.json manifest must be attached from a GitHub repo URL".to_string()
+            })?;
+            let owner = slug.split('/').next().unwrap_or(slug);
+            vec![manifest.into_catalog_app(slug, owner)?]
+        } else {
+            return Err(
+            "Unrecognized shelf.json format (expected { apps: [...] } or a valid ShelfManifest)"
+                .into(),
+        );
+        };
+
+    if apps.len() > MAX_PERSONAL_SHELF_APPS {
+        return Err(format!(
+            "Personal shelf.json exceeds the {MAX_PERSONAL_SHELF_APPS} app limit"
+        ));
+    }
+
+    let mut seen_ids = HashSet::new();
+    for app in &mut apps {
+        validate_catalog_app(app)?;
+        if !seen_ids.insert(app.id.clone()) {
+            return Err(format!(
+                "Duplicate app id in personal shelf.json: {}",
+                app.id
+            ));
+        }
+        app.user_added = true;
+        app.from_personal_sync = true;
+    }
+    Ok(apps)
+}
+
+/// Fetches and validates a user's personal GitHub `shelf.json` with ETag caching and private-repo support.
+pub fn fetch_personal_shelf(
+    url_input: &str,
+    etag: Option<&str>,
+    token: Option<&str>,
+) -> Result<PersonalShelfFetchOutcome, String> {
+    let norm = normalize_personal_shelf_url(url_input)?;
+    let agent = super::github::build_api_agent();
+    let tok = token.map(str::trim).filter(|s| !s.is_empty());
+
+    // GitHub Gist URL -> fetch JSON from Gist API.
+    if let Some(gist_api) = norm.gist_api_url.as_deref() {
+        let mut req = agent
+            .get(gist_api)
+            .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(t) = tok {
+            req = req.header("Authorization", &format!("Bearer {t}"));
+        }
+        if let Some(tag) = etag {
+            req = req.header("If-None-Match", tag);
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| format!("Failed fetching GitHub Gist: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 304 {
+            return Ok(PersonalShelfFetchOutcome::NotModified);
+        }
+        if status != 200 {
+            return Err(format!("GitHub Gist returned HTTP {status}"));
+        }
+        let resp_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_PERSONAL_SHELF_BYTES as u64 + 65536)
+            .read_to_string()
+            .map_err(|e| format!("Failed reading GitHub Gist body: {e}"))?;
+        let gist: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("Invalid Gist API JSON: {e}"))?;
+        let files = gist
+            .get("files")
+            .and_then(|f| f.as_object())
+            .ok_or_else(|| "Gist contains no files".to_string())?;
+        let file_obj = files
+            .get("shelf.json")
+            .or_else(|| {
+                files
+                    .iter()
+                    .find(|(k, _)| k.to_ascii_lowercase().ends_with(".json"))
+                    .map(|(_, v)| v)
+            })
+            .ok_or_else(|| "Gist does not contain a shelf.json file".to_string())?;
+        let content = file_obj
+            .get("content")
+            .and_then(|c| c.as_str())
+            .ok_or_else(|| "Gist file content is empty or truncated".to_string())?;
+        let apps = parse_and_validate_personal_shelf(content, None)?;
+        return Ok(PersonalShelfFetchOutcome::Updated(PersonalShelfSyncData {
+            apps,
+            etag: resp_etag,
+        }));
+    }
+
+    // Raw GitHub URL first (0 REST API quota).
+    let mut raw_req = agent
+        .get(&norm.raw_url)
+        .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")));
+    if let Some(tag) = etag {
+        raw_req = raw_req.header("If-None-Match", tag);
+    }
+    let raw_res = raw_req.call();
+    match raw_res {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            if status == 304 {
+                return Ok(PersonalShelfFetchOutcome::NotModified);
+            }
+            if status == 200 {
+                let resp_etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body = resp
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_PERSONAL_SHELF_BYTES as u64 + 1)
+                    .read_to_string()
+                    .map_err(|e| format!("Failed reading personal shelf.json: {e}"))?;
+                let apps = parse_and_validate_personal_shelf(&body, norm.fallback_repo.as_deref())?;
+                return Ok(PersonalShelfFetchOutcome::Updated(PersonalShelfSyncData {
+                    apps,
+                    etag: resp_etag,
+                }));
+            }
+            if status != 404 {
+                return Err(format!("Personal shelf.json returned HTTP {status}"));
+            }
+        }
+        Err(err) => {
+            if tok.is_none() || norm.api_fallback_url.is_none() {
+                return Err(format!("Failed fetching personal shelf.json: {err}"));
+            }
+        }
+    }
+
+    // Fallback to GitHub Contents API for private repos when a token is configured.
+    if let (Some(api_url), Some(t)) = (norm.api_fallback_url.as_deref(), tok) {
+        let mut api_req = agent
+            .get(api_url)
+            .header("User-Agent", concat!("Shelf/", env!("CARGO_PKG_VERSION")))
+            .header("Accept", "application/vnd.github.raw+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", &format!("Bearer {t}"));
+        if let Some(tag) = etag {
+            api_req = api_req.header("If-None-Match", tag);
+        }
+        let mut resp = api_req
+            .call()
+            .map_err(|e| format!("Failed fetching personal shelf.json via GitHub API: {e}"))?;
+        let status = resp.status().as_u16();
+        if status == 304 {
+            return Ok(PersonalShelfFetchOutcome::NotModified);
+        }
+        if status == 200 {
+            let resp_etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(MAX_PERSONAL_SHELF_BYTES as u64 + 1)
+                .read_to_string()
+                .map_err(|e| format!("Failed reading personal shelf.json: {e}"))?;
+            let apps = parse_and_validate_personal_shelf(&body, norm.fallback_repo.as_deref())?;
+            return Ok(PersonalShelfFetchOutcome::Updated(PersonalShelfSyncData {
+                apps,
+                etag: resp_etag,
+            }));
+        }
+        return Err(format!("Personal shelf.json returned HTTP {status}"));
+    }
+
+    Err(
+        "Could not find shelf.json at that GitHub URL (if private, add a GitHub token in Settings)"
+            .into(),
+    )
+}
 
 const EMBEDDED_DEFAULT_CATALOG: &str = include_str!("../../catalog/community.json");
 
@@ -226,6 +625,7 @@ pub fn format_community_catalog_entry(app: &CatalogApp) -> Result<String, String
         executable,
         install_kind,
         silent_args,
+        platforms,
     } = &normalized.source;
 
     let mut source = serde_json::Map::new();
@@ -275,6 +675,13 @@ pub fn format_community_catalog_entry(app: &CatalogApp) -> Result<String, String
                 .map_err(|e| format!("Failed to serialize silent args: {e}"))?,
         );
     }
+    if !platforms.is_empty() {
+        source.insert(
+            "platforms".into(),
+            serde_json::to_value(platforms)
+                .map_err(|e| format!("Failed to serialize platforms: {e}"))?,
+        );
+    }
     entry.insert("source".into(), serde_json::Value::Object(source));
 
     serde_json::to_string_pretty(&serde_json::Value::Object(entry))
@@ -305,7 +712,9 @@ pub fn build_community_issue_url(
         CommunitySubmissionKind::NewApp | CommunitySubmissionKind::EditApp => {
             let json = format_community_catalog_entry(app)?;
             let (request_type, title) = match kind {
-                CommunitySubmissionKind::NewApp => ("Add new app", format!("[Catalog]: Add {name}")),
+                CommunitySubmissionKind::NewApp => {
+                    ("Add new app", format!("[Catalog]: Add {name}"))
+                }
                 CommunitySubmissionKind::EditApp => {
                     ("Update existing app", format!("[Catalog]: Update {name}"))
                 }
@@ -471,38 +880,39 @@ pub fn promote_installed_to_personal(
             executable,
             install_kind: installed.install_kind,
             silent_args: None,
+            platforms: BTreeMap::new(),
         },
         user_added: true,
+        from_personal_sync: false,
     };
     validate_catalog_app(&app)?;
     register_custom_app(config, app.clone());
     Ok(app)
 }
 
-/// Merges the active Community catalog and user-added apps.
-///
-/// When `remote` is `Some`, it is authoritative for Community apps so remote removals/takedowns
-/// propagate immediately instead of resurfacing embedded `base` entries. `base` is used only as
-/// the offline fallback when `remote` is `None`.
-///
-/// `removed_apps` tombstones exclude Community entries while leaving Personal `custom_apps` intact.
-pub fn merge_catalogs(
+/// Merges Community catalog, personal synced `shelf.json` apps, and local custom apps.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_catalogs_for_os(
     base: Catalog,
     remote: Option<Catalog>,
+    personal_synced: &[CatalogApp],
     custom: &[CatalogApp],
     hidden_app_ids: &[String],
     include_community: bool,
+    target_os: TargetOs,
+    filter_community_by_os: bool,
 ) -> Vec<CatalogApp> {
     let hidden: HashSet<&str> = hidden_app_ids.iter().map(String::as_str).collect();
     let mut merged: Vec<CatalogApp> = Vec::new();
 
-    let mut upsert = |mut app: CatalogApp, mark_user: bool| {
+    let mut upsert = |mut app: CatalogApp, mark_user: bool, mark_synced: bool| {
         if validate_catalog_app(&app).is_err() {
             return;
         }
         if mark_user {
             app.user_added = true;
         }
+        app.from_personal_sync = mark_synced;
         if let Some(pos) = merged.iter().position(|existing| existing.id == app.id) {
             if app.icon_url.as_deref().is_none_or(|u| u.trim().is_empty())
                 && merged[pos]
@@ -520,25 +930,48 @@ pub fn merge_catalogs(
 
     if include_community {
         let active = remote.unwrap_or(base);
-        let removed_ids: HashSet<String> = active
-            .removed_apps
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
+        let removed_ids: HashSet<String> = active.removed_apps.into_iter().map(|r| r.id).collect();
         for app in active.apps {
-            if !removed_ids.contains(&app.id) {
-                upsert(app, false);
+            if removed_ids.contains(&app.id) {
+                continue;
             }
+            if filter_community_by_os && !app.supports_os(target_os) {
+                continue;
+            }
+            upsert(app, false, false);
         }
     }
+    for app in personal_synced {
+        upsert(app.clone(), true, true);
+    }
     for app in custom {
-        upsert(app.clone(), true);
+        upsert(app.clone(), true, false);
     }
 
     merged
         .into_iter()
         .filter(|app| app.user_added || !hidden.contains(app.id.as_str()))
         .collect()
+}
+
+/// Merges the active Community catalog and user-added apps (backwards-compatible wrapper).
+pub fn merge_catalogs(
+    base: Catalog,
+    remote: Option<Catalog>,
+    custom: &[CatalogApp],
+    hidden_app_ids: &[String],
+    include_community: bool,
+) -> Vec<CatalogApp> {
+    merge_catalogs_for_os(
+        base,
+        remote,
+        &[],
+        custom,
+        hidden_app_ids,
+        include_community,
+        TargetOs::Windows,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -565,8 +998,10 @@ mod tests {
                 executable: Some(format!("{id}.exe")),
                 install_kind: InstallKind::NsisInstaller,
                 silent_args: None,
+                platforms: BTreeMap::new(),
             },
             user_added: false,
+            from_personal_sync: false,
         }
     }
 
@@ -593,7 +1028,10 @@ mod tests {
         let remote = Catalog {
             version: 1,
             name: "Remote".into(),
-            apps: vec![sample_app("bench", "Bench"), sample_app("newtool", "NewTool")],
+            apps: vec![
+                sample_app("bench", "Bench"),
+                sample_app("newtool", "NewTool"),
+            ],
             removed_apps: Vec::new(),
         };
         let custom = vec![sample_app("custom1", "CustomApp")];
@@ -629,8 +1067,7 @@ mod tests {
 
         // A user's Personal copy with the same ID stays visible.
         let personal_clip = sample_app("clip", "Clip Personal");
-        let merged_with_personal =
-            merge_catalogs(base, Some(remote), &[personal_clip], &[], true);
+        let merged_with_personal = merge_catalogs(base, Some(remote), &[personal_clip], &[], true);
         assert!(
             merged_with_personal
                 .iter()
@@ -654,7 +1091,10 @@ mod tests {
             removed_apps: vec![tombstone.clone()],
         };
         let removed = active_removed_apps(&base, Some(&remote));
-        assert_eq!(find_removed_app(&base, Some(&remote), "old-tool"), Some(tombstone.clone()));
+        assert_eq!(
+            find_removed_app(&base, Some(&remote), "old-tool"),
+            Some(tombstone.clone())
+        );
         assert!(is_app_tombstoned(&removed, "old-tool"));
 
         let mut installed = BTreeMap::new();
@@ -983,11 +1423,17 @@ mod tests {
                     assert!(obj.contains_key(req.as_str().unwrap()));
                 }
                 for key in obj.keys() {
-                    assert!(rem_props.contains_key(key), "unexpected removed_apps key: {key}");
+                    assert!(
+                        rem_props.contains_key(key),
+                        "unexpected removed_apps key: {key}"
+                    );
                 }
                 let id = obj["id"].as_str().unwrap();
                 assert!(seen_removed.insert(id), "duplicate removed id: {id}");
-                assert!(!seen_ids.contains(id), "id in both apps and removed_apps: {id}");
+                assert!(
+                    !seen_ids.contains(id),
+                    "id in both apps and removed_apps: {id}"
+                );
                 assert!(!obj["removed_at"].as_str().unwrap().is_empty());
                 assert!(!obj["reason"].as_str().unwrap().is_empty());
                 assert!(valid_sev.contains(obj["severity"].as_str().unwrap()));
@@ -1116,7 +1562,8 @@ mod tests {
         assert!(req_url.contains("template=community-request.yml"));
         assert!(crate::platform::validate_http_url(&req_url).is_ok());
 
-        let light_req = build_community_request_url(Some("owner/cool-app"), Some("Cool App")).unwrap();
+        let light_req =
+            build_community_request_url(Some("owner/cool-app"), Some("Cool App")).unwrap();
         assert!(light_req.contains("template=community-request.yml"));
         assert!(light_req.contains("repo=owner%2Fcool-app"));
         assert!(build_community_request_url(Some("not-a-repo"), None).is_err());
@@ -1157,5 +1604,109 @@ mod tests {
         assert!(!huge_url.contains("catalog_json="));
         assert!(huge_url.len() <= 4000);
         assert!(crate::platform::validate_http_url(&huge_url).is_ok());
+    }
+
+    #[test]
+    fn normalizes_and_validates_personal_shelf_urls() {
+        let bare = normalize_personal_shelf_url("alice/my-apps").unwrap();
+        assert_eq!(
+            bare.raw_url,
+            "https://raw.githubusercontent.com/alice/my-apps/HEAD/shelf.json"
+        );
+        assert!(bare.api_fallback_url.is_some());
+
+        let blob = normalize_personal_shelf_url(
+            "https://github.com/alice/dotfiles/blob/main/apps/shelf.json",
+        )
+        .unwrap();
+        assert_eq!(
+            blob.raw_url,
+            "https://raw.githubusercontent.com/alice/dotfiles/main/apps/shelf.json"
+        );
+        assert_eq!(
+            blob.api_fallback_url.as_deref(),
+            Some("https://api.github.com/repos/alice/dotfiles/contents/apps/shelf.json?ref=main")
+        );
+
+        let gist = normalize_personal_shelf_url("https://gist.github.com/alice/abc123def").unwrap();
+        assert_eq!(
+            gist.gist_api_url.as_deref(),
+            Some("https://api.github.com/gists/abc123def")
+        );
+
+        for bad in [
+            "http://github.com/alice/my-apps",
+            "https://evil.example/shelf.json",
+            "https://github.com/alice/repo/blob/main/../secret.json",
+            "https://github.com/alice/repo/blob/main/README.md",
+            "   ",
+        ] {
+            assert!(
+                normalize_personal_shelf_url(bad).is_err(),
+                "should reject: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_personal_shelf_formats_rejects_secrets_and_filters_community_by_os() {
+        let multi = r##"{
+            "schema_version": 1,
+            "apps": [{
+                "id": "my-tool",
+                "name": "MyTool",
+                "tagline": "Cross-platform tool",
+                "author": "alice",
+                "category": "Utilities",
+                "accent": "#3B82F6",
+                "source": {
+                    "type": "github_release",
+                    "repo": "alice/my-tool",
+                    "install_kind": "auto",
+                    "platforms": {
+                        "macos": { "install_kind": "macos_dmg", "asset_patterns": ["*.dmg"] },
+                        "linux": { "install_kind": "linux_appimage", "asset_patterns": ["*.AppImage"] }
+                    }
+                }
+            }]
+        }"##;
+        let apps = parse_and_validate_personal_shelf(multi, None).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert!(apps[0].user_added);
+        assert!(apps[0].from_personal_sync);
+        assert!(apps[0].supports_os(TargetOs::Macos));
+        assert!(apps[0].supports_os(TargetOs::Linux));
+
+        // Embedded token rejected.
+        let with_secret = r#"{"apps":[],"github_token":"ghp_should_reject"}"#;
+        assert!(parse_and_validate_personal_shelf(with_secret, None).is_err());
+
+        // Legacy Windows-only Community apps hidden on macOS/Linux by default.
+        let base = load_embedded_catalog().unwrap();
+        let win_list = merge_catalogs_for_os(
+            base.clone(),
+            None,
+            &apps,
+            &[],
+            &[],
+            true,
+            TargetOs::Windows,
+            true,
+        );
+        assert!(win_list.iter().any(|a| !a.user_added));
+        assert!(
+            win_list
+                .iter()
+                .any(|a| a.id == "my-tool" && a.from_personal_sync)
+        );
+
+        let mac_list =
+            merge_catalogs_for_os(base, None, &apps, &[], &[], true, TargetOs::Macos, true);
+        assert!(mac_list.iter().all(|a| a.user_added));
+        assert!(
+            mac_list
+                .iter()
+                .any(|a| a.id == "my-tool" && a.from_personal_sync)
+        );
     }
 }

@@ -1,3 +1,4 @@
+use super::UninstallEntry;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -25,24 +26,14 @@ use windows_sys::Win32::{
     UI::{
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
-            FindWindowW, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow,
-            ShowWindow, ShowWindowAsync,
+            FindWindowW, IsZoomed, SPI_GETCLIENTAREAANIMATION, SW_MAXIMIZE, SW_RESTORE,
+            SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
         },
     },
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UninstallEntry {
-    pub key_name: String,
-    pub display_name: String,
-    pub install_location: Option<PathBuf>,
-    pub display_icon: Option<PathBuf>,
-    pub uninstall_string: Option<String>,
-    pub quiet_uninstall_string: Option<String>,
-}
 
 /// Holds the named single-instance Win32 mutex for the lifetime of the process.
 pub struct SingleInstanceGuard(HANDLE);
@@ -188,18 +179,76 @@ pub fn desktop_dir() -> Option<PathBuf> {
     directories::UserDirs::new().and_then(|u| u.desktop_dir().map(PathBuf::from))
 }
 
+pub fn desktop_shortcut_path(desk_dir: &Path, app_name: &str) -> PathBuf {
+    let safe_name = crate::core::model::sanitize_path_label(app_name);
+    desk_dir.join(format!("{safe_name}.lnk"))
+}
+
+pub fn app_menu_shortcut_path(_app_id: &str, app_name: &str) -> Option<PathBuf> {
+    let safe_name = crate::core::model::sanitize_path_label(app_name);
+    start_menu_shelf_dir().map(|dir| dir.join(format!("{safe_name}.lnk")))
+}
+
+pub fn create_app_shortcut(
+    target_exe: &Path,
+    shortcut_path: &Path,
+    _app_name: &str,
+    description: &str,
+    _icon_path: Option<&Path>,
+    _category: &str,
+) -> Result<(), String> {
+    create_shortcut(target_exe, shortcut_path, description)
+}
+
+pub fn secret_storage_label() -> &'static str {
+    "DPAPI encrypted"
+}
+
+pub fn store_secret(
+    _account_key: &str,
+    secrets_file: &Path,
+    plaintext: &str,
+) -> Result<(), String> {
+    if plaintext.is_empty() {
+        return delete_secret(_account_key, secrets_file);
+    }
+    let encrypted = protect_secret(plaintext)?;
+    crate::core::storage::write_bytes_atomic(secrets_file, &encrypted)
+}
+
+pub fn load_secret(_account_key: &str, secrets_file: &Path) -> Option<String> {
+    let bytes = fs::read(secrets_file).ok()?;
+    unprotect_secret(&bytes).ok()
+}
+
+pub fn delete_secret(_account_key: &str, secrets_file: &Path) -> Result<(), String> {
+    if secrets_file.exists() {
+        fs::remove_file(secrets_file)
+            .map_err(|e| format!("Failed removing {}: {e}", secrets_file.display()))?;
+    }
+    Ok(())
+}
+
 pub fn create_shortcut(
     target_exe: &Path,
     shortcut_path: &Path,
     description: &str,
 ) -> Result<(), String> {
     if let Some(parent) = shortcut_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating shortcut directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed creating shortcut directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
 
-    let mut link = mslnk::ShellLink::new(target_exe)
-        .map_err(|e| format!("Failed preparing shortcut for {}: {e}", target_exe.display()))?;
+    let mut link = mslnk::ShellLink::new(target_exe).map_err(|e| {
+        format!(
+            "Failed preparing shortcut for {}: {e}",
+            target_exe.display()
+        )
+    })?;
     if !description.is_empty() {
         link.set_name(Some(description.to_string()));
     }
@@ -400,7 +449,9 @@ fn collect_uninstall_subkey(
 
         let child_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         let child_path = format!(r"{subkey}\{child_name}");
-        if let Some(entry) = read_uninstall_entry(root, &child_path, &format!("{scope}\\{child_name}")) {
+        if let Some(entry) =
+            read_uninstall_entry(root, &child_path, &format!("{scope}\\{child_name}"))
+        {
             out.insert(entry.key_name.clone(), entry);
         }
     }
@@ -514,6 +565,16 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to open Explorer for {}: {e}", target.display()))?;
     Ok(())
+}
+
+/// Settings > Accessibility > Visual effects > Animation effects, switched off.
+pub fn prefers_reduced_motion() -> bool {
+    let mut enabled: i32 = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the pointer, which outlives the call.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+    };
+    ok != 0 && enabled == 0
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {

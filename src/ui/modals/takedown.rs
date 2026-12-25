@@ -1,6 +1,6 @@
 use super::{
     add_app::smooth_progress_card, close_modal_btn, field_label, helper_caption, input_box,
-    primary_btn_stateful, secondary_btn, wrap_centered_modal,
+    primary_btn_stateful, scroll_body, secondary_btn, wrap_centered_modal,
 };
 use crate::ui::{
     app::{ModalState, ShelfApp, TakedownDraft},
@@ -124,7 +124,7 @@ pub(super) fn render_takedown_modal(
                             ),
                     )
                     .child(helper_caption(
-                        "GitHub requires a classic token with 'public_repo' checked to submit takedown issues from Shelf. Saved encrypted on this PC.",
+                        "GitHub requires a classic token with 'public_repo' checked to submit takedown issues from Shelf. Saved securely on this device.",
                     ))
                     .child(
                         div()
@@ -254,27 +254,22 @@ pub(super) fn render_takedown_modal(
                     .flex_col()
                     .gap(px(8.))
                     .child(field_label("Requester role"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .children(REQUESTER_ROLES.iter().map(|&role| {
-                                let active = draft.requester_role == role;
-                                choice_pill(
-                                    SharedString::from(format!("td-role-{role}")),
-                                    role,
-                                    active,
-                                    cx.listener(move |s, _, _, cx| {
-                                        if let ModalState::Takedown(d) = &mut s.modal {
-                                            d.requester_role = role;
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                            })),
-                    ),
+                    .child(div().flex().flex_row().flex_wrap().gap(px(8.)).children(
+                        REQUESTER_ROLES.iter().map(|&role| {
+                            let active = draft.requester_role == role;
+                            choice_pill(
+                                SharedString::from(format!("td-role-{role}")),
+                                role,
+                                active,
+                                cx.listener(move |s, _, _, cx| {
+                                    if let ModalState::Takedown(d) = &mut s.modal {
+                                        d.requester_role = role;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -282,27 +277,22 @@ pub(super) fn render_takedown_modal(
                     .flex_col()
                     .gap(px(8.))
                     .child(field_label("Reason for takedown"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .children(TAKEDOWN_REASONS.iter().map(|&reason| {
-                                let active = draft.reason == reason;
-                                choice_pill(
-                                    SharedString::from(format!("td-reason-{reason}")),
-                                    reason,
-                                    active,
-                                    cx.listener(move |s, _, _, cx| {
-                                        if let ModalState::Takedown(d) = &mut s.modal {
-                                            d.reason = reason;
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                            })),
-                    ),
+                    .child(div().flex().flex_row().flex_wrap().gap(px(8.)).children(
+                        TAKEDOWN_REASONS.iter().map(|&reason| {
+                            let active = draft.reason == reason;
+                            choice_pill(
+                                SharedString::from(format!("td-reason-{reason}")),
+                                reason,
+                                active,
+                                cx.listener(move |s, _, _, cx| {
+                                    if let ModalState::Takedown(d) = &mut s.modal {
+                                        d.reason = reason;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -386,6 +376,7 @@ pub(super) fn render_takedown_modal(
         .id("takedown-dialog")
         .w(px(560.))
         .max_w_full()
+        .max_h_full()
         .rounded(px(RADIUS_LG))
         .bg(c(BG_CANVAS))
         .border_1()
@@ -396,6 +387,7 @@ pub(super) fn render_takedown_modal(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
+                .flex_shrink_0()
                 .px(px(24.))
                 .pt(px(20.))
                 .pb(px(16.))
@@ -426,7 +418,7 @@ pub(super) fn render_takedown_modal(
                 )
                 .child(close_modal_btn("close-takedown", cx)),
         )
-        .child(body)
+        .child(scroll_body("takedown-scroll", body))
         .child(
             div()
                 .h(px(64.))
@@ -478,7 +470,7 @@ pub(super) fn render_takedown_modal(
                 ),
         );
 
-    wrap_centered_modal("takedown", dialog, cx)
+    wrap_centered_modal("takedown", app_state.modal_anim_gen, dialog, cx)
 }
 
 fn choice_pill(
@@ -511,11 +503,7 @@ fn choice_pill(
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(if active {
-            c(INK_BTN_TEXT)
-        } else {
-            c(TEXT_INK)
-        })
+        .text_color(if active { c(INK_BTN_TEXT) } else { c(TEXT_INK) })
         .when(!active, |s| s.hover(|h| h.border_color(c(TEXT_INK))))
         .cursor_pointer()
         .on_click(on_click)

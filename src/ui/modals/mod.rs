@@ -1,18 +1,20 @@
 mod add_app;
-mod details;
 mod help;
 mod settings;
 mod takedown;
+mod viewer;
 
 pub use help::EXAMPLE_SHELF_MANIFEST_JSON;
 
 use super::{
     app::{ModalState, ShelfApp},
+    motion,
     theme::{
-        BG_CANVAS, BG_SURFACE_SOFT, BG_SURFACE_STRONG, FONT_MONO, INK_BTN_BG, ON_PRIMARY, PRIMARY,
-        PRIMARY_ACTIVE, PRIMARY_DISABLED, RADIUS_FULL, RADIUS_LG, RADIUS_SM, SEMANTIC_NEGATIVE,
-        SEMANTIC_NEGATIVE_HOVER, TEXT_INK, TEXT_MUTED, c, elevation_shadow, hairline_default,
-        hairline_soft, overlay_backdrop, svg_icon,
+        BG_CANVAS, BG_SURFACE_SOFT, BG_SURFACE_STRONG, BORDER_STRONG, FONT_MONO, INK_BTN_BG,
+        KeyboardFocus as _, ON_NEGATIVE, ON_PRIMARY, ON_UPDATE, PRIMARY, PRIMARY_ACTIVE,
+        PRIMARY_DISABLED, RADIUS_FULL, RADIUS_LG, RADIUS_SM, SEMANTIC_NEGATIVE,
+        SEMANTIC_NEGATIVE_HOVER, TEXT_INK, TEXT_MUTED, UPDATE_FILL, UPDATE_FILL_HOVER, c, c_alpha,
+        elevation_shadow, hairline_default, hairline_soft, overlay_backdrop, svg_icon,
     },
 };
 use gpui::{prelude::*, *};
@@ -29,7 +31,6 @@ pub fn render_modal(
 ) -> Option<AnyElement> {
     match &app.modal {
         ModalState::None => None,
-        ModalState::Details(id) => Some(details::render_details_drawer(app, id, cx)),
         ModalState::AddApp(draft) => Some(add_app::render_add_app_modal(app, draft, window, cx)),
         ModalState::Settings(draft) => {
             Some(settings::render_settings_modal(app, draft, window, cx))
@@ -42,6 +43,10 @@ pub fn render_modal(
         ModalState::ConfirmRemovePersonal(id) => {
             Some(render_confirm_remove_personal_modal(app, id, cx))
         }
+        ModalState::CommandMenu(menu) => Some(app.render_command_menu(menu, window, cx)),
+        ModalState::Screenshot { app_id, index } => Some(viewer::render_screenshot_viewer(
+            app, app_id, *index, window, cx,
+        )),
     }
 }
 
@@ -166,7 +171,7 @@ fn render_confirm_remove_personal_modal(
                 }),
         );
 
-    wrap_centered_modal("remove-personal", dialog, cx)
+    wrap_centered_modal("remove-personal", app_state.modal_anim_gen, dialog, cx)
 }
 
 fn render_confirm_uninstall_modal(
@@ -257,19 +262,34 @@ fn render_confirm_uninstall_modal(
                 )),
         );
 
-    wrap_centered_modal("uninstall", dialog, cx)
+    wrap_centered_modal("uninstall", app_state.modal_anim_gen, dialog, cx)
 }
 
 pub(super) fn wrap_centered_modal<E: IntoElement + Styled + 'static>(
     name: &'static str,
+    modal_anim_gen: u64,
     dialog: E,
     cx: &mut Context<ShelfApp>,
 ) -> AnyElement {
+    let scrim_target = overlay_backdrop();
+    let scrim_start = rgba(0x00000000);
+    let animated_dialog = div()
+        .w_full()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(dialog)
+        .with_animation(
+            ElementId::Name(format!("modal-dialog-{name}-{modal_anim_gen}").into()),
+            motion::timed(320, motion::apple_ease),
+            |el, t| el.opacity(t).mt(px((1.0 - t) * 18.0)),
+        );
+
     div()
         .id(SharedString::from(format!("modal-backdrop-{name}")))
         .absolute()
         .inset_0()
-        .bg(overlay_backdrop())
         .occlude()
         .flex()
         .items_center()
@@ -282,8 +302,18 @@ pub(super) fn wrap_centered_modal<E: IntoElement + Styled + 'static>(
                 cx.notify();
             }),
         )
-        .child(dialog)
+        .child(animated_dialog)
+        .with_animation(
+            ElementId::Name(format!("modal-scrim-{name}-{modal_anim_gen}").into()),
+            motion::timed(220, motion::smooth_step),
+            move |el, t| el.bg(motion::lerp_color(scrim_start, scrim_target, t)),
+        )
         .into_any_element()
+}
+
+/// Middle section of a dialog: shrinks and scrolls so the header and footer always stay on screen.
+pub(super) fn scroll_body(id: &'static str, body: AnyElement) -> impl IntoElement {
+    div().id(id).min_h_0().overflow_y_scroll().child(body)
 }
 
 pub(super) fn helper_caption(text: &'static str) -> impl IntoElement {
@@ -299,8 +329,60 @@ pub(super) fn toggle_row_with_hint(
     label: &'static str,
     hint: &'static str,
     checked: bool,
+    is_recently_toggled: bool,
+    switch_anim_gen: u64,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let target_x = if checked { 23.0f32 } else { 3.0f32 };
+    let from_x = if checked { 3.0f32 } else { 23.0f32 };
+    let bg_off = hairline_default();
+    let bg_on = c(INK_BTN_BG);
+
+    let knob_base = div()
+        .absolute()
+        .top(px(3.))
+        .size(px(18.))
+        .rounded(px(RADIUS_FULL))
+        .bg(c(BG_CANVAS))
+        .shadow(elevation_shadow());
+
+    let animate = is_recently_toggled && switch_anim_gen > 0;
+    let knob: AnyElement = if animate {
+        knob_base
+            .with_animation(
+                ElementId::Name(format!("switch-knob-{id}-{switch_anim_gen}").into()),
+                motion::timed(220, motion::snappy_ease),
+                move |el, t| el.left(px(motion::lerp(from_x, target_x, t))),
+            )
+            .into_any_element()
+    } else {
+        knob_base.left(px(target_x)).into_any_element()
+    };
+
+    let track_base = div()
+        .flex_shrink_0()
+        .relative()
+        .w(px(44.))
+        .h(px(24.))
+        .rounded(px(RADIUS_FULL))
+        .child(knob);
+
+    let track: AnyElement = if animate {
+        let a = if checked { bg_off } else { bg_on };
+        let b = if checked { bg_on } else { bg_off };
+        track_base
+            .with_animation(
+                ElementId::Name(format!("switch-track-{id}-{switch_anim_gen}").into()),
+                motion::timed(220, motion::snappy_ease),
+                move |el, t| el.bg(motion::lerp_color(a, b, t)),
+            )
+            .into_any_element()
+    } else {
+        track_base
+            .bg(if checked { bg_on } else { bg_off })
+            .into_any_element()
+    };
+
     div()
         .id(id)
         .py(px(4.))
@@ -332,30 +414,7 @@ pub(super) fn toggle_row_with_hint(
                         .child(hint),
                 ),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(44.))
-                .h(px(24.))
-                .p(px(3.))
-                .rounded(px(RADIUS_FULL))
-                .bg(if checked {
-                    c(INK_BTN_BG)
-                } else {
-                    hairline_default()
-                })
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .when(!checked, |el| el.justify_start())
-                .child(
-                    div()
-                        .size(px(18.))
-                        .rounded(px(RADIUS_FULL))
-                        .bg(c(BG_CANVAS)),
-                ),
-        )
+        .child(track)
 }
 
 pub(super) fn modal_header(
@@ -384,10 +443,13 @@ pub(super) fn close_modal_btn(id: &'static str, cx: &mut Context<ShelfApp>) -> i
         .id(id)
         .size(px(32.))
         .flex_shrink_0()
+        .border_1()
+        .border_color(c_alpha(BG_CANVAS, 0.0))
+        .keyboard_focus(PRIMARY)
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(RADIUS_FULL))
+        .rounded(px(RADIUS_SM))
         .hover(|s| s.bg(c(BG_SURFACE_STRONG)))
         .cursor_pointer()
         .tooltip(|w, cx| Tooltip::new("Close (Esc)").build(w, cx))
@@ -414,8 +476,12 @@ pub(super) fn input_box(state: &Entity<InputState>, focused: bool) -> Div {
         .items_center()
         .rounded(px(RADIUS_SM))
         .bg(c(BG_CANVAS))
-        .when(focused, |s| s.border_2().border_color(c(TEXT_INK)))
-        .when(!focused, |s| s.border_1().border_color(hairline_default()))
+        .border_1()
+        .border_color(if focused {
+            c(PRIMARY)
+        } else {
+            hairline_default()
+        })
         .child(
             div().w_full().min_w_0().child(
                 Input::new(state)
@@ -426,7 +492,7 @@ pub(super) fn input_box(state: &Entity<InputState>, focused: bool) -> Div {
         )
 }
 
-pub(super) fn meta_kv(k: &'static str, v: String, val_color: Rgba) -> impl IntoElement {
+pub(in crate::ui) fn meta_kv(k: &'static str, v: String, val_color: Rgba) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -442,7 +508,7 @@ pub(super) fn meta_kv(k: &'static str, v: String, val_color: Rgba) -> impl IntoE
         )
 }
 
-pub(super) fn primary_btn(
+pub(in crate::ui) fn primary_btn(
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -476,13 +542,42 @@ pub(super) fn primary_btn_stateful(
     if disabled {
         base.cursor_default()
     } else {
-        base.hover(|s| s.bg(c(PRIMARY_ACTIVE)))
+        base.border_2()
+            .border_color(c(PRIMARY))
+            .keyboard_focus(TEXT_INK)
+            .hover(|s| s.bg(c(PRIMARY_ACTIVE)))
             .cursor_pointer()
             .on_click(on_click)
     }
 }
 
-pub(super) fn secondary_btn(
+/// Amber button for installing a waiting update.
+pub(in crate::ui) fn update_btn(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(40.))
+        .px(px(20.))
+        .rounded(px(RADIUS_SM))
+        .bg(rgb(UPDATE_FILL))
+        .border_2()
+        .border_color(rgb(UPDATE_FILL))
+        .keyboard_focus(TEXT_INK)
+        .hover(|s| s.bg(rgb(UPDATE_FILL_HOVER)))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(ON_UPDATE))
+        .on_click(on_click)
+        .child(label)
+}
+
+pub(in crate::ui) fn secondary_btn(
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -514,7 +609,8 @@ pub(super) fn secondary_btn_stateful(
     if disabled {
         base.opacity(0.45).cursor_default()
     } else {
-        base.hover(|s| s.bg(c(BG_SURFACE_SOFT)).border_color(c(TEXT_INK)))
+        base.keyboard_focus(PRIMARY)
+            .hover(|s| s.bg(c(BG_SURFACE_SOFT)).border_color(c(BORDER_STRONG)))
             .cursor_pointer()
             .on_click(on_click)
     }
@@ -531,6 +627,9 @@ pub(super) fn danger_btn(
         .px(px(20.))
         .rounded(px(RADIUS_SM))
         .bg(c(SEMANTIC_NEGATIVE))
+        .border_2()
+        .border_color(c(SEMANTIC_NEGATIVE))
+        .keyboard_focus(TEXT_INK)
         .hover(|s| s.bg(c(SEMANTIC_NEGATIVE_HOVER)))
         .cursor_pointer()
         .flex()
@@ -538,7 +637,7 @@ pub(super) fn danger_btn(
         .justify_center()
         .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(c(ON_PRIMARY))
+        .text_color(c(ON_NEGATIVE))
         .on_click(on_click)
         .child(label)
 }

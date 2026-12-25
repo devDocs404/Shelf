@@ -4,17 +4,19 @@ use super::{
 };
 use crate::ui::{
     app::{ModalState, SettingsDraft, SettingsSection, ShelfApp},
+    motion,
     theme::{
-        BG_CANVAS, BG_SURFACE_SOFT, FONT_MONO, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM,
-        SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE, TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow,
-        hairline_default, hairline_soft, svg_icon,
+        BG_CANVAS, BG_SELECTED, BG_SURFACE_SOFT, FONT_MONO, KeyboardFocus as _, PRIMARY,
+        RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE,
+        TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow, hairline_default, hairline_soft,
+        svg_icon,
     },
 };
 use gpui::{prelude::*, *};
 use gpui_component::tooltip::Tooltip;
 use shelf::{
     core::{
-        model::{ThemeMode, format_bytes},
+        model::{MotionMode, ThemeMode, format_bytes},
         self_update, storage,
     },
     platform,
@@ -68,6 +70,54 @@ fn normalize_settings_inputs(
     })
 }
 
+/// A row of choices where exactly one is picked.
+fn segmented<T: Copy + PartialEq + 'static, const N: usize>(
+    id: &'static str,
+    options: [(T, &'static str); N],
+    current: T,
+    cx: &mut Context<ShelfApp>,
+    pick: impl Fn(&mut ShelfApp, T, &mut Window, &mut Context<ShelfApp>) + Copy + 'static,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .h(px(36.))
+        .p(px(3.))
+        .rounded(px(RADIUS_FULL))
+        .bg(c(BG_SURFACE_SOFT))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .children(options.map(|(value, label)| {
+            let active = current == value;
+            div()
+                .id(SharedString::from(format!("{id}-{label}")))
+                .h(px(30.))
+                .px(px(14.))
+                .rounded(px(RADIUS_FULL))
+                .border_1()
+                .border_color(c_alpha(BG_SURFACE_SOFT, 0.0))
+                .keyboard_focus(PRIMARY)
+                .when(active, |s| s.bg(c(BG_SELECTED)).shadow(elevation_shadow()))
+                .flex()
+                .items_center()
+                .text_size(px(13.))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { c(TEXT_INK) } else { c(TEXT_MUTED) })
+                .hover(|s| s.text_color(c(TEXT_INK)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    pick(s, value, window, cx);
+                    cx.notify();
+                }))
+                .child(label)
+        }))
+}
+
 pub(super) fn render_settings_modal(
     app_state: &ShelfApp,
     draft: &SettingsDraft,
@@ -77,6 +127,7 @@ pub(super) fn render_settings_modal(
     let section = draft.active_section;
     let theme_mode = draft.theme_mode;
     let enable_community = draft.enable_community_apps;
+    let motion_mode = draft.motion_mode;
     let check_startup = draft.check_on_startup;
     let notify_on_updates = draft.notify_on_updates;
     let create_shortcuts = draft.create_shortcuts;
@@ -99,11 +150,56 @@ pub(super) fn render_settings_modal(
         .read(cx)
         .focus_handle(cx)
         .is_focused(window);
+    let personal_url_focused = draft
+        .personal_shelf_url_input
+        .read(cx)
+        .focus_handle(cx)
+        .is_focused(window);
     let self_repo_focused = draft
         .self_repo_input
         .read(cx)
         .focus_handle(cx)
         .is_focused(window);
+    let current_os = shelf::core::model::TargetOs::current();
+    let personal_attached = app_state
+        .config
+        .personal_shelf_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
+    let personal_total = app_state.personal_synced_apps.len();
+    let personal_compat = app_state
+        .personal_synced_apps
+        .iter()
+        .filter(|a| a.supports_os(current_os))
+        .count();
+    let personal_status_text = if app_state.syncing_personal_shelf {
+        "Syncing personal shelf.json...".to_string()
+    } else if let Some(err) = &app_state.personal_shelf_error {
+        err.clone()
+    } else if personal_attached {
+        format!(
+            "Synced · {personal_total} apps ({personal_compat} for {})",
+            current_os.label()
+        )
+    } else {
+        "Attach a GitHub repo, blob URL, raw URL, or Gist containing shelf.json".to_string()
+    };
+    let (shortcut_title, shortcut_hint) = match current_os {
+        shelf::core::model::TargetOs::Windows => (
+            "Start Menu shortcuts",
+            "Creates Windows Start Menu entries for portable apps",
+        ),
+        shelf::core::model::TargetOs::Macos => (
+            "Applications shortcuts",
+            "Creates symlinks in ~/Applications for installed apps",
+        ),
+        shelf::core::model::TargetOs::Linux => (
+            "App menu shortcuts",
+            "Creates .desktop entries in ~/.local/share/applications",
+        ),
+    };
+    let mod_key = crate::ui::app::mod_key_label();
+    let secret_label = format!("ghp_•••••••• · {}", platform::secret_storage_label());
 
     let community_count = app_state.apps.iter().filter(|a| !a.user_added).count();
     let my_apps_count = app_state.config.custom_apps.len();
@@ -132,12 +228,24 @@ pub(super) fn render_settings_modal(
         ("Not set", c(TEXT_MUTED))
     };
 
-    let section_title = match section {
-        SettingsSection::General => "General",
-        SettingsSection::Catalog => "Catalog",
-        SettingsSection::GitHub => "GitHub",
-        SettingsSection::Storage => "Storage",
-        SettingsSection::Shortcuts => "Shortcuts",
+    let (section_title, section_subtitle) = match section {
+        SettingsSection::General => (
+            "General",
+            "Theme, startup checks, notifications, and install folder.",
+        ),
+        SettingsSection::Catalog => (
+            "Catalog",
+            "Community feed, personal Shelf sync, and hidden apps.",
+        ),
+        SettingsSection::GitHub => ("GitHub", "Personal access token and OS-encrypted storage."),
+        SettingsSection::Storage => (
+            "Storage",
+            "Manage cached icons, metadata, and Shelf updates.",
+        ),
+        SettingsSection::Shortcuts => (
+            "Shortcuts",
+            "Keyboard navigation available everywhere in Shelf.",
+        ),
     };
 
     let body = match section {
@@ -168,59 +276,67 @@ pub(super) fn render_settings_modal(
                             )
                             .child(helper_caption("Choose Shelf's color theme")),
                     )
+                    .child(segmented(
+                        "settings-theme",
+                        [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System]
+                            .map(|mode| (mode, mode.label())),
+                        theme_mode,
+                        cx,
+                        |s, mode, window, cx| {
+                            if let ModalState::Settings(d) = &mut s.modal {
+                                d.theme_mode = mode;
+                            }
+                            s.apply_theme(mode, window, cx);
+                        },
+                    )),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .h(px(36.))
-                            .p(px(3.))
-                            .rounded(px(RADIUS_FULL))
-                            .bg(c(BG_SURFACE_SOFT))
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
-                            .items_center()
+                            .flex_col()
                             .gap(px(2.))
-                            .children(
-                                [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System]
-                                    .into_iter()
-                                    .map(|mode| {
-                                        let active = theme_mode == mode;
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "settings-theme-{}",
-                                                mode.label()
-                                            )))
-                                            .h(px(30.))
-                                            .px(px(14.))
-                                            .rounded(px(RADIUS_FULL))
-                                            .when(active, |s| {
-                                                s.bg(c(BG_CANVAS)).shadow(elevation_shadow())
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(13.))
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if active {
-                                                c(TEXT_INK)
-                                            } else {
-                                                c(TEXT_MUTED)
-                                            })
-                                            .hover(|s| s.text_color(c(TEXT_INK)))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |s, _, window, cx| {
-                                                if let ModalState::Settings(d) = &mut s.modal {
-                                                    d.theme_mode = mode;
-                                                }
-                                                s.apply_theme(mode, window, cx);
-                                                cx.notify();
-                                            }))
-                                            .child(mode.label())
-                                    }),
-                            ),
-                    ),
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(TEXT_INK))
+                                    .child("Motion"),
+                            )
+                            .child(helper_caption(match motion_mode {
+                                MotionMode::System if app_state.system_reduced_motion => {
+                                    "Off, because animations are off in your system settings"
+                                }
+                                MotionMode::System => "Follows your system settings",
+                                MotionMode::Reduced => "Nothing slides or fades",
+                                MotionMode::Full => "Always on, whatever your system settings say",
+                            })),
+                    )
+                    .child(segmented(
+                        "settings-motion",
+                        [
+                            (MotionMode::Full, "Full"),
+                            (MotionMode::Reduced, "Reduced"),
+                            (MotionMode::System, "System"),
+                        ],
+                        motion_mode,
+                        cx,
+                        |s, mode, _, _| {
+                            if let ModalState::Settings(d) = &mut s.modal {
+                                d.motion_mode = mode;
+                            }
+                            s.apply_motion_preference(mode);
+                        },
+                    )),
             )
             .child(divider())
             .child(toggle_row_with_hint(
@@ -228,10 +344,13 @@ pub(super) fn render_settings_modal(
                 "Check for updates on startup",
                 "Automatically checks GitHub Releases when Shelf opens",
                 check_startup,
+                app_state.toggled_switch_id == Some("toggle-startup"),
+                app_state.switch_anim_gen,
                 cx.listener(|s, _, _, cx| {
                     if let ModalState::Settings(d) = &mut s.modal {
                         d.check_on_startup = !d.check_on_startup;
                     }
+                    s.record_switch_toggle("toggle-startup");
                     cx.notify();
                 }),
             ))
@@ -241,23 +360,29 @@ pub(super) fn render_settings_modal(
                 "Desktop notifications",
                 "Notify when Shelf or installed apps have updates",
                 notify_on_updates,
+                app_state.toggled_switch_id == Some("toggle-notify-updates"),
+                app_state.switch_anim_gen,
                 cx.listener(|s, _, _, cx| {
                     if let ModalState::Settings(d) = &mut s.modal {
                         d.notify_on_updates = !d.notify_on_updates;
                     }
+                    s.record_switch_toggle("toggle-notify-updates");
                     cx.notify();
                 }),
             ))
             .child(divider())
             .child(toggle_row_with_hint(
                 "toggle-shortcuts",
-                "Start Menu shortcuts",
-                "Creates Windows Start Menu entries for portable apps",
+                shortcut_title,
+                shortcut_hint,
                 create_shortcuts,
+                app_state.toggled_switch_id == Some("toggle-shortcuts"),
+                app_state.switch_anim_gen,
                 cx.listener(|s, _, _, cx| {
                     if let ModalState::Settings(d) = &mut s.modal {
                         d.create_shortcuts = !d.create_shortcuts;
                     }
+                    s.record_switch_toggle("toggle-shortcuts");
                     cx.notify();
                 }),
             ))
@@ -331,12 +456,25 @@ pub(super) fn render_settings_modal(
             .child(toggle_row_with_hint(
                 "toggle-community",
                 "Community apps",
-                "Show and sync open-source Windows apps from the main catalog",
+                match current_os {
+                    shelf::core::model::TargetOs::Windows => {
+                        "Show and sync open-source Windows apps from the main catalog"
+                    }
+                    shelf::core::model::TargetOs::Macos => {
+                        "Show and sync open-source macOS apps from the main catalog"
+                    }
+                    shelf::core::model::TargetOs::Linux => {
+                        "Show and sync open-source Linux apps from the main catalog"
+                    }
+                },
                 enable_community,
+                app_state.toggled_switch_id == Some("toggle-community"),
+                app_state.switch_anim_gen,
                 cx.listener(|s, _, _, cx| {
                     if let ModalState::Settings(d) = &mut s.modal {
                         d.enable_community_apps = !d.enable_community_apps;
                     }
+                    s.record_switch_toggle("toggle-community");
                     cx.notify();
                 }),
             ))
@@ -367,6 +505,98 @@ pub(super) fn render_settings_modal(
                             }),
                         )))
                     }),
+            )
+            .child(divider())
+            .child(
+                div()
+                    .p(px(14.))
+                    .rounded(px(RADIUS_MD))
+                    .bg(c(BG_SURFACE_SOFT))
+                    .border_1()
+                    .border_color(hairline_soft())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(field_label("Personal Shelf Sync (GitHub shelf.json)"))
+                            .when(personal_attached, |el| {
+                                el.child(
+                                    div()
+                                        .id("settings-detach-personal-shelf")
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(SEMANTIC_NEGATIVE))
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|s, _, window, cx| {
+                                            if let ModalState::Settings(d) = &s.modal {
+                                                d.personal_shelf_url_input.update(cx, |inp, cx| {
+                                                    inp.set_value("", window, cx);
+                                                });
+                                            }
+                                            s.detach_personal_shelf();
+                                            cx.notify();
+                                        }))
+                                        .child("Detach"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(
+                                input_box(&draft.personal_shelf_url_input, personal_url_focused)
+                                    .flex_1(),
+                            )
+                            .child(secondary_btn(
+                                "settings-sync-personal-shelf",
+                                if app_state.syncing_personal_shelf {
+                                    "Syncing..."
+                                } else if personal_attached {
+                                    "Sync now"
+                                } else {
+                                    "Validate & Attach"
+                                },
+                                cx.listener(|s, _, _, cx| {
+                                    let url_val = match &s.modal {
+                                        ModalState::Settings(d) => d
+                                            .personal_shelf_url_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string(),
+                                        _ => return,
+                                    };
+                                    if url_val.is_empty() {
+                                        s.set_toast(
+                                            "Enter a GitHub repository or shelf.json URL",
+                                            true,
+                                        );
+                                    } else {
+                                        s.start_sync_personal_shelf(Some(url_val), true);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(if app_state.personal_shelf_error.is_some() {
+                                c(SEMANTIC_NEGATIVE)
+                            } else {
+                                c(TEXT_MUTED)
+                            })
+                            .child(personal_status_text),
+                    ),
             )
             .child(divider())
             .child(
@@ -563,9 +793,7 @@ pub(super) fn render_settings_modal(
                                                         .text_size(px(12.))
                                                         .text_color(c(TEXT_MUTED))
                                                         .truncate()
-                                                        .child(
-                                                            "ghp_•••••••• · DPAPI encrypted",
-                                                        ),
+                                                        .child(secret_label),
                                                 ),
                                         ),
                                 )
@@ -847,6 +1075,98 @@ pub(super) fn render_settings_modal(
             .child(divider())
             .child(
                 div()
+                    .p(px(14.))
+                    .rounded(px(RADIUS_MD))
+                    .bg(c(BG_SURFACE_SOFT))
+                    .border_1()
+                    .border_color(hairline_soft())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(field_label("Personal Shelf Sync (GitHub shelf.json)"))
+                            .when(personal_attached, |el| {
+                                el.child(
+                                    div()
+                                        .id("settings-detach-personal-shelf")
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(SEMANTIC_NEGATIVE))
+                                        .hover(|s| s.underline())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|s, _, window, cx| {
+                                            if let ModalState::Settings(d) = &s.modal {
+                                                d.personal_shelf_url_input.update(cx, |inp, cx| {
+                                                    inp.set_value("", window, cx);
+                                                });
+                                            }
+                                            s.detach_personal_shelf();
+                                            cx.notify();
+                                        }))
+                                        .child("Detach"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(
+                                input_box(&draft.personal_shelf_url_input, personal_url_focused)
+                                    .flex_1(),
+                            )
+                            .child(secondary_btn(
+                                "settings-sync-personal-shelf",
+                                if app_state.syncing_personal_shelf {
+                                    "Syncing..."
+                                } else if personal_attached {
+                                    "Sync now"
+                                } else {
+                                    "Validate & Attach"
+                                },
+                                cx.listener(|s, _, _, cx| {
+                                    let url_val = match &s.modal {
+                                        ModalState::Settings(d) => d
+                                            .personal_shelf_url_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string(),
+                                        _ => return,
+                                    };
+                                    if url_val.is_empty() {
+                                        s.set_toast(
+                                            "Enter a GitHub repository or shelf.json URL",
+                                            true,
+                                        );
+                                    } else {
+                                        s.start_sync_personal_shelf(Some(url_val), true);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(if app_state.personal_shelf_error.is_some() {
+                                c(SEMANTIC_NEGATIVE)
+                            } else {
+                                c(TEXT_MUTED)
+                            })
+                            .child(personal_status_text),
+                    ),
+            )
+            .child(divider())
+            .child(
+                div()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -867,7 +1187,7 @@ pub(super) fn render_settings_modal(
                                     .child("Cache"),
                             )
                             .child(helper_caption(
-                                "Clears cached icons, release metadata, and READMEs",
+                                "Clears cached icons, screenshots, release metadata, and READMEs",
                             )),
                     )
                     .child(div().flex_shrink_0().child(secondary_btn(
@@ -882,16 +1202,19 @@ pub(super) fn render_settings_modal(
 
         SettingsSection::Shortcuts => {
             let rows: &[(&str, &[&str])] = &[
-                ("Focus search", &["Ctrl", "K"]),
-                ("Add app or request", &["Ctrl", "N"]),
-                ("Open Settings", &["Ctrl", ","]),
+                ("Find any app or action", &[mod_key, "K"]),
+                ("Search apps", &[mod_key, "F"]),
+                ("Show downloads", &[mod_key, "J"]),
+                ("Add app or request", &[mod_key, "N"]),
+                ("Open Settings", &[mod_key, ","]),
                 ("Open Help & Guide", &["F1"]),
                 ("Refresh & check updates", &["F5"]),
-                ("Refresh (alternate)", &["Ctrl", "R"]),
-                ("Switch to Apps", &["Ctrl", "1"]),
-                ("Switch to Installed", &["Ctrl", "2"]),
-                ("Switch to Updates", &["Ctrl", "3"]),
-                ("Close modal or clear search", &["Esc"]),
+                ("Refresh (alternate)", &[mod_key, "R"]),
+                ("Switch to Discover", &[mod_key, "1"]),
+                ("Switch to Installed", &[mod_key, "2"]),
+                ("Switch to Updates", &[mod_key, "3"]),
+                ("Leave an app page", &["Alt", "←"]),
+                ("Close, go back or clear search", &["Esc"]),
             ];
             let mut col = div()
                 .flex()
@@ -973,7 +1296,7 @@ pub(super) fn render_settings_modal(
                 .child(
                     // Left sidebar
                     div()
-                        .w(px(200.))
+                        .w(px(210.))
                         .flex_shrink_0()
                         .h_full()
                         .p(px(16.))
@@ -989,46 +1312,112 @@ pub(super) fn render_settings_modal(
                                 .px(px(12.))
                                 .pt(px(4.))
                                 .pb(px(14.))
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(TEXT_INK))
-                                .child("Settings"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .size(px(26.))
+                                        .rounded(px(8.))
+                                        .bg(c_alpha(PRIMARY, 0.12))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(svg_icon("settings", 14., c(PRIMARY))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(17.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(TEXT_INK))
+                                        .child("Settings"),
+                                ),
                         )
-                        .child(sidebar_item(
-                            "sliders",
-                            "General",
-                            SettingsSection::General,
-                            section == SettingsSection::General,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "globe",
-                            "Catalog",
-                            SettingsSection::Catalog,
-                            section == SettingsSection::Catalog,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "github",
-                            "GitHub",
-                            SettingsSection::GitHub,
-                            section == SettingsSection::GitHub,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "hard-drive",
-                            "Storage",
-                            SettingsSection::Storage,
-                            section == SettingsSection::Storage,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "keyboard",
-                            "Shortcuts",
-                            SettingsSection::Shortcuts,
-                            section == SettingsSection::Shortcuts,
-                            cx,
-                        )),
+                        .child({
+                            let idx = |sec: SettingsSection| match sec {
+                                SettingsSection::General => 0.0f32,
+                                SettingsSection::Catalog => 1.0,
+                                SettingsSection::GitHub => 2.0,
+                                SettingsSection::Storage => 3.0,
+                                SettingsSection::Shortcuts => 4.0,
+                            };
+                            let from_y = idx(app_state.prev_settings_section) * 42.0;
+                            let to_y = idx(section) * 42.0;
+                            let pill_base = div()
+                                .id("settings-sidebar-pill")
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(px(38.))
+                                .rounded(px(RADIUS_SM))
+                                .bg(c(BG_SELECTED))
+                                .border_1()
+                                .border_color(hairline_soft())
+                                .shadow(elevation_shadow());
+                            let pill: AnyElement = if app_state.modal_section_anim_gen > 0
+                                && app_state.prev_settings_section != section
+                            {
+                                pill_base
+                                    .with_animation(
+                                        ElementId::Name(
+                                            format!(
+                                                "settings-pill-{}",
+                                                app_state.modal_section_anim_gen
+                                            )
+                                            .into(),
+                                        ),
+                                        motion::timed(280, motion::apple_ease),
+                                        move |el, t| el.top(px(motion::lerp(from_y, to_y, t))),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                pill_base.top(px(to_y)).into_any_element()
+                            };
+
+                            div().relative().flex().flex_col().child(pill).child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(sidebar_item(
+                                        "sliders",
+                                        "General",
+                                        SettingsSection::General,
+                                        section == SettingsSection::General,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "globe",
+                                        "Catalog",
+                                        SettingsSection::Catalog,
+                                        section == SettingsSection::Catalog,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "github",
+                                        "GitHub",
+                                        SettingsSection::GitHub,
+                                        section == SettingsSection::GitHub,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "hard-drive",
+                                        "Storage",
+                                        SettingsSection::Storage,
+                                        section == SettingsSection::Storage,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "keyboard",
+                                        "Shortcuts",
+                                        SettingsSection::Shortcuts,
+                                        section == SettingsSection::Shortcuts,
+                                        cx,
+                                    )),
+                            )
+                        }),
                 )
                 .child(
                     // Right content pane
@@ -1041,32 +1430,61 @@ pub(super) fn render_settings_modal(
                         .child(
                             div()
                                 .px(px(24.))
-                                .pt(px(18.))
-                                .pb(px(14.))
+                                .pt(px(16.))
+                                .pb(px(12.))
                                 .border_b_1()
                                 .border_color(hairline_soft())
                                 .flex()
                                 .flex_row()
-                                .items_center()
+                                .items_start()
                                 .justify_between()
+                                .gap(px(12.))
                                 .child(
                                     div()
-                                        .text_size(px(18.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c(TEXT_INK))
-                                        .child(section_title),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(18.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(TEXT_INK))
+                                                .child(section_title),
+                                        )
+                                        .child(helper_caption(section_subtitle)),
                                 )
                                 .child(close_modal_btn("close-settings", cx)),
                         )
-                        .child(
+                        .child({
+                            let animated_body: AnyElement = if app_state.modal_section_anim_gen > 0
+                            {
+                                div()
+                                    .child(body)
+                                    .with_animation(
+                                        ElementId::Name(
+                                            format!(
+                                                "settings-body-{}",
+                                                app_state.modal_section_anim_gen
+                                            )
+                                            .into(),
+                                        ),
+                                        motion::timed(240, motion::apple_ease),
+                                        |el, t| el.opacity(t).mt(px((1.0 - t) * 10.0)),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                body
+                            };
                             div()
                                 .id("settings-scroll-body")
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .p(px(20.))
-                                .child(body),
-                        ),
+                                .child(animated_body)
+                        }),
                 ),
         )
         .child(
@@ -1087,7 +1505,10 @@ pub(super) fn render_settings_modal(
                         .font_family(FONT_MONO)
                         .text_size(px(12.))
                         .text_color(c(TEXT_MUTED))
-                        .child(format!("Shelf {} · by SMH Labs", self_update::current_version())),
+                        .child(format!(
+                            "Shelf {} · by SMH Labs",
+                            self_update::current_version()
+                        )),
                 )
                 .child(
                     div()
@@ -1105,113 +1526,157 @@ pub(super) fn render_settings_modal(
                             }),
                         ))
                         .child(primary_btn(
-                    "settings-save",
-                    "Save settings",
-                    cx.listener(|s, _, window, cx| {
-                        if s.config_load_failed {
-                            s.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
-                            cx.notify();
-                            return;
-                        }
-                        let ModalState::Settings(d) = &s.modal else {
-                            return;
-                        };
-                        let cat_url = d.catalog_url_input.read(cx).value().to_string();
-                        let apps_dir = d.apps_dir_input.read(cx).value().to_string();
-                        let new_token = d.token_input.read(cx).value().trim().to_string();
-                        let self_repo = d.self_repo_input.read(cx).value().to_string();
-                        let enable_community = d.enable_community_apps;
-                        let check_on_startup = d.check_on_startup;
-                        let notify_on_updates = d.notify_on_updates;
-                        let create_shortcuts = d.create_shortcuts;
-                        let clear_token_requested = d.clear_token_requested;
-                        let next_theme_mode = d.theme_mode;
+                            "settings-save",
+                            "Save settings",
+                            cx.listener(|s, _, window, cx| {
+                                if s.config_load_failed {
+                                    s.set_toast(storage::CONFIG_WRITE_BLOCKED_MSG, true);
+                                    cx.notify();
+                                    return;
+                                }
+                                let ModalState::Settings(d) = &s.modal else {
+                                    return;
+                                };
+                                let cat_url = d.catalog_url_input.read(cx).value().to_string();
+                                let personal_url_raw = d
+                                    .personal_shelf_url_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_string();
+                                let apps_dir = d.apps_dir_input.read(cx).value().to_string();
+                                let new_token = d.token_input.read(cx).value().trim().to_string();
+                                let self_repo = d.self_repo_input.read(cx).value().to_string();
+                                let enable_community = d.enable_community_apps;
+                                let check_on_startup = d.check_on_startup;
+                                let notify_on_updates = d.notify_on_updates;
+                                let create_shortcuts = d.create_shortcuts;
+                                let clear_token_requested = d.clear_token_requested;
+                                let next_theme_mode = d.theme_mode;
+                                let motion_mode = d.motion_mode;
 
-                        let normalized = match normalize_settings_inputs(
-                            &s.paths.root,
-                            &cat_url,
-                            &apps_dir,
-                            &self_repo,
-                        ) {
-                            Ok(vals) => vals,
-                            Err(err) => {
-                                s.set_toast(err, true);
+                                let normalized = match normalize_settings_inputs(
+                                    &s.paths.root,
+                                    &cat_url,
+                                    &apps_dir,
+                                    &self_repo,
+                                ) {
+                                    Ok(vals) => vals,
+                                    Err(err) => {
+                                        s.set_toast(err, true);
+                                        cx.notify();
+                                        return;
+                                    }
+                                };
+
+                                let normalized_personal_url = if personal_url_raw.is_empty() {
+                                    None
+                                } else {
+                                    match shelf::core::catalog::normalize_personal_shelf_url(
+                                        &personal_url_raw,
+                                    ) {
+                                        Ok(norm) => Some(norm.display_url),
+                                        Err(err) => {
+                                            s.set_toast(err, true);
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
+                                };
+                                let personal_url_changed =
+                                    normalized_personal_url != s.config.personal_shelf_url;
+
+                                let next_paths =
+                                    s.paths.with_apps_dir(normalized.apps_dir.as_deref());
+                                if let Err(err) = next_paths.ensure_dirs() {
+                                    s.set_toast(err, true);
+                                    cx.notify();
+                                    return;
+                                }
+
+                                let mut next_config = s.config.clone();
+                                next_config.catalog_url = normalized.catalog_url;
+                                next_config.personal_shelf_url = normalized_personal_url.clone();
+                                next_config.apps_dir = normalized.apps_dir;
+                                next_config.shelf_self_repo = normalized.shelf_self_repo;
+                                next_config.enable_community_apps = enable_community;
+                                next_config.check_updates_on_startup = check_on_startup;
+                                next_config.notify_on_updates = notify_on_updates;
+                                next_config.create_start_menu_shortcuts = create_shortcuts;
+                                next_config.theme_mode = next_theme_mode;
+                                next_config.motion_mode = motion_mode;
+
+                                let token_res = if !new_token.is_empty() {
+                                    match storage::save_github_token(&next_paths, Some(&new_token))
+                                    {
+                                        Ok(()) => {
+                                            next_config.github_token = Some(new_token.clone());
+                                            s.config.github_token = Some(new_token);
+                                            Ok(())
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                } else if clear_token_requested {
+                                    match storage::save_github_token(&next_paths, None) {
+                                        Ok(()) => {
+                                            next_config.github_token = None;
+                                            s.config.github_token = None;
+                                            Ok(())
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    Ok(())
+                                };
+
+                                if let Err(err) = token_res {
+                                    s.set_toast(err, true);
+                                    cx.notify();
+                                    return;
+                                }
+
+                                match storage::save_config_guarded(
+                                    &next_paths,
+                                    &next_config,
+                                    s.config_load_failed,
+                                ) {
+                                    Ok(()) => {
+                                        s.config = next_config;
+                                        s.paths = next_paths;
+                                        if personal_url_changed {
+                                            if normalized_personal_url.is_none() {
+                                                s.personal_synced_apps.clear();
+                                                s.personal_shelf_etag = None;
+                                                s.personal_shelf_error = None;
+                                                storage::clear_cached_personal_shelf(&s.paths);
+                                            } else {
+                                                s.personal_shelf_etag = None;
+                                                s.personal_shelf_error = None;
+                                            }
+                                        }
+                                        s.modal = ModalState::None;
+                                        window.focus(&s.focus_handle);
+                                        s.apply_theme(s.config.theme_mode, window, cx);
+                                        s.rebuild_merged_apps();
+                                        s.spawn_icon_fetches();
+                                        s.start_check_all_updates();
+                                        s.start_check_shelf_update();
+                                        if personal_url_changed
+                                            && let Some(url) = normalized_personal_url
+                                        {
+                                            s.start_sync_personal_shelf(Some(url), true);
+                                        }
+                                        s.set_toast("Settings saved", false);
+                                    }
+                                    Err(err) => s.set_toast(err, true),
+                                }
                                 cx.notify();
-                                return;
-                            }
-                        };
-
-                        let next_paths = s.paths.with_apps_dir(normalized.apps_dir.as_deref());
-                        if let Err(err) = next_paths.ensure_dirs() {
-                            s.set_toast(err, true);
-                            cx.notify();
-                            return;
-                        }
-
-                        let mut next_config = s.config.clone();
-                        next_config.catalog_url = normalized.catalog_url;
-                        next_config.apps_dir = normalized.apps_dir;
-                        next_config.shelf_self_repo = normalized.shelf_self_repo;
-                        next_config.enable_community_apps = enable_community;
-                        next_config.check_updates_on_startup = check_on_startup;
-                        next_config.notify_on_updates = notify_on_updates;
-                        next_config.create_start_menu_shortcuts = create_shortcuts;
-                        next_config.theme_mode = next_theme_mode;
-
-                        let token_res = if !new_token.is_empty() {
-                            match storage::save_github_token(&next_paths, Some(&new_token)) {
-                                Ok(()) => {
-                                    next_config.github_token = Some(new_token.clone());
-                                    s.config.github_token = Some(new_token);
-                                    Ok(())
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else if clear_token_requested {
-                            match storage::save_github_token(&next_paths, None) {
-                                Ok(()) => {
-                                    next_config.github_token = None;
-                                    s.config.github_token = None;
-                                    Ok(())
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            Ok(())
-                        };
-
-                        if let Err(err) = token_res {
-                            s.set_toast(err, true);
-                            cx.notify();
-                            return;
-                        }
-
-                        match storage::save_config_guarded(
-                            &next_paths,
-                            &next_config,
-                            s.config_load_failed,
-                        ) {
-                            Ok(()) => {
-                                s.config = next_config;
-                                s.paths = next_paths;
-                                s.modal = ModalState::None;
-                                window.focus(&s.focus_handle);
-                                s.apply_theme(s.config.theme_mode, window, cx);
-                                s.rebuild_merged_apps();
-                                s.spawn_icon_fetches();
-                                s.start_check_all_updates();
-                                s.start_check_shelf_update();
-                                s.set_toast("Settings saved", false);
-                            }
-                            Err(err) => s.set_toast(err, true),
-                        }
-                        cx.notify();
-                    }),
-                )),
+                            }),
+                        )),
                 ),
         );
 
-    wrap_centered_modal("settings", dialog, cx)
+    wrap_centered_modal("settings", app_state.modal_anim_gen, dialog, cx)
 }
 
 fn sidebar_item(
@@ -1230,13 +1695,6 @@ fn sidebar_item(
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .when(active, |s| {
-            s.bg(c(BG_CANVAS))
-                .border_1()
-                .border_color(hairline_soft())
-                .shadow(elevation_shadow())
-        })
-        .when(!active, |s| s.border_1().border_color(rgba(0x00000000)))
         .text_size(px(14.))
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -1248,14 +1706,19 @@ fn sidebar_item(
         .cursor_pointer()
         .on_click(cx.listener(move |s, _, _, cx| {
             if let ModalState::Settings(d) = &mut s.modal {
-                d.active_section = target;
+                let prev = d.active_section;
+                if prev != target {
+                    s.prev_settings_section = prev;
+                    d.active_section = target;
+                    s.modal_section_anim_gen = s.modal_section_anim_gen.wrapping_add(1);
+                }
             }
             cx.notify();
         }))
         .child(svg_icon(
             icon,
             15.,
-            if active { c(TEXT_INK) } else { c(TEXT_MUTED) },
+            if active { c(PRIMARY) } else { c(TEXT_MUTED) },
         ))
         .child(label)
 }

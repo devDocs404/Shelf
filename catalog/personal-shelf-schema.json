@@ -1,0 +1,120 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Personal Shelf Sync List (shelf.json)",
+  "description": "Cross-platform personal app list synced from a user's GitHub repository or Gist. Never include secrets or tokens.",
+  "type": "object",
+  "required": ["apps"],
+  "additionalProperties": false,
+  "definitions": {
+    "platformConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "asset_patterns": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "exclude_patterns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "checksum_patterns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "executable": {
+          "type": ["string", "null"]
+        },
+        "install_kind": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "portable_exe",
+            "portable_zip",
+            "nsis_installer",
+            "msi_installer",
+            "macos_dmg",
+            "macos_app_zip",
+            "macos_pkg",
+            "linux_appimage",
+            "linux_tarball",
+            "linux_deb",
+            "linux_rpm",
+            "portable_binary"
+          ]
+        },
+        "silent_args": {
+          "type": ["array", "null"],
+          "items": { "type": "string" }
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "version": { "type": "integer", "minimum": 1 },
+    "name": { "type": "string" },
+    "exported_at_unix": { "type": "integer", "minimum": 0 },
+    "apps": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "tagline", "author", "category", "accent", "source"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "name": { "type": "string", "minLength": 1 },
+          "tagline": { "type": "string" },
+          "author": { "type": "string" },
+          "category": { "type": "string" },
+          "accent": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+          "icon_url": { "type": ["string", "null"] },
+          "homepage": { "type": ["string", "null"] },
+          "user_added": { "type": "boolean" },
+          "source": {
+            "type": "object",
+            "required": ["type", "repo"],
+            "additionalProperties": false,
+            "properties": {
+              "type": { "type": "string", "enum": ["github_release"] },
+              "repo": { "type": "string", "pattern": "^[^/\\s]+/[^/\\s]+$" },
+              "asset_patterns": { "type": "array", "items": { "type": "string" } },
+              "exclude_patterns": { "type": "array", "items": { "type": "string" } },
+              "checksum_patterns": { "type": "array", "items": { "type": "string" } },
+              "executable": { "type": ["string", "null"] },
+              "install_kind": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "portable_exe",
+                  "portable_zip",
+                  "nsis_installer",
+                  "msi_installer",
+                  "macos_dmg",
+                  "macos_app_zip",
+                  "macos_pkg",
+                  "linux_appimage",
+                  "linux_tarball",
+                  "linux_deb",
+                  "linux_rpm",
+                  "portable_binary"
+                ]
+              },
+              "silent_args": { "type": ["array", "null"], "items": { "type": "string" } },
+              "platforms": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "windows": { "$ref": "#/definitions/platformConfig" },
+                  "macos": { "$ref": "#/definitions/platformConfig" },
+                  "linux": { "$ref": "#/definitions/platformConfig" }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

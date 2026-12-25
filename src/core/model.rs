@@ -45,6 +45,72 @@ pub struct ShelfManifestInstaller {
     pub silent_args: Option<Vec<String>>,
 }
 
+/// Target operating system for multi-platform app manifests and asset selection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetOs {
+    Windows,
+    Macos,
+    Linux,
+}
+
+impl TargetOs {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Windows
+        }
+    }
+
+    pub const fn all() -> [Self; 3] {
+        [Self::Windows, Self::Macos, Self::Linux]
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Macos => "macOS",
+            Self::Linux => "Linux",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Windows => "Win",
+            Self::Macos => "macOS",
+            Self::Linux => "Linux",
+        }
+    }
+}
+
+/// Per-OS installer configuration inside `AppSource::GithubRelease::platforms`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlatformSourceConfig {
+    pub asset_patterns: Vec<String>,
+    pub exclude_patterns: Vec<String>,
+    pub checksum_patterns: Vec<String>,
+    pub executable: Option<String>,
+    pub install_kind: InstallKind,
+    pub silent_args: Option<Vec<String>>,
+}
+
+impl PlatformSourceConfig {
+    pub fn from_manifest(inst: &ShelfManifestInstaller) -> Self {
+        Self {
+            asset_patterns: inst.asset_patterns.clone(),
+            exclude_patterns: inst.exclude_patterns.clone(),
+            checksum_patterns: inst.checksum_patterns.clone(),
+            executable: Some(inst.executable.trim().to_string()),
+            install_kind: inst.install_kind,
+            silent_args: inst.silent_args.clone(),
+        }
+    }
+}
+
 /// Standardized repository-root `shelf.json` manifest required for Community apps.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShelfManifest {
@@ -57,7 +123,10 @@ pub struct ShelfManifest {
     pub icon: String,
     #[serde(default)]
     pub homepage: Option<String>,
-    pub installer: ShelfManifestInstaller,
+    #[serde(default)]
+    pub installer: Option<ShelfManifestInstaller>,
+    #[serde(default)]
+    pub platforms: BTreeMap<TargetOs, ShelfManifestInstaller>,
 }
 
 impl ShelfManifest {
@@ -83,6 +152,44 @@ impl ShelfManifest {
             .map(str::to_string)
             .or_else(|| Some(format!("https://github.com/{slug}")));
 
+        let mut platforms_map = BTreeMap::new();
+        for (&os, inst) in &self.platforms {
+            platforms_map.insert(os, PlatformSourceConfig::from_manifest(inst));
+        }
+
+        let primary = self
+            .installer
+            .as_ref()
+            .or_else(|| self.platforms.get(&TargetOs::Windows))
+            .or_else(|| self.platforms.values().next());
+
+        let (
+            asset_patterns,
+            exclude_patterns,
+            checksum_patterns,
+            executable,
+            install_kind,
+            silent_args,
+        ) = if let Some(inst) = primary {
+            (
+                inst.asset_patterns.clone(),
+                inst.exclude_patterns.clone(),
+                inst.checksum_patterns.clone(),
+                Some(inst.executable.trim().to_string()),
+                inst.install_kind,
+                inst.silent_args.clone(),
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                InstallKind::Auto,
+                None,
+            )
+        };
+
         let app = CatalogApp {
             id: self.id.clone(),
             name: self.name.trim().to_string(),
@@ -94,14 +201,16 @@ impl ShelfManifest {
             homepage,
             source: AppSource::GithubRelease {
                 repo: slug,
-                asset_patterns: self.installer.asset_patterns.clone(),
-                exclude_patterns: self.installer.exclude_patterns.clone(),
-                checksum_patterns: self.installer.checksum_patterns.clone(),
-                executable: Some(self.installer.executable.trim().to_string()),
-                install_kind: self.installer.install_kind,
-                silent_args: self.installer.silent_args.clone(),
+                asset_patterns,
+                exclude_patterns,
+                checksum_patterns,
+                executable,
+                install_kind,
+                silent_args,
+                platforms: platforms_map,
             },
             user_added: false,
+            from_personal_sync: false,
         };
         validate_community_app(&app)?;
         Ok(app)
@@ -124,6 +233,15 @@ pub struct CatalogApp {
     pub source: AppSource,
     #[serde(default)]
     pub user_added: bool,
+    /// Runtime-only marker for entries loaded from the user's attached GitHub `shelf.json`.
+    #[serde(default, skip_serializing)]
+    pub from_personal_sync: bool,
+}
+
+impl CatalogApp {
+    pub fn supports_os(&self, os: TargetOs) -> bool {
+        self.source.resolve_for_os(os, !self.user_added).is_some()
+    }
 }
 
 /// Packaging/installation strategy for a release artifact.
@@ -136,6 +254,15 @@ pub enum InstallKind {
     PortableZip,
     NsisInstaller,
     MsiInstaller,
+    MacosDmg,
+    MacosAppZip,
+    MacosPkg,
+    #[serde(rename = "linux_appimage")]
+    LinuxAppImage,
+    LinuxTarball,
+    LinuxDeb,
+    LinuxRpm,
+    PortableBinary,
 }
 
 impl InstallKind {
@@ -146,15 +273,89 @@ impl InstallKind {
             Self::PortableZip => "Portable ZIP",
             Self::NsisInstaller => "Windows Installer",
             Self::MsiInstaller => "MSI Installer",
+            Self::MacosDmg => "macOS DMG",
+            Self::MacosAppZip => "macOS App Archive",
+            Self::MacosPkg => "macOS PKG",
+            Self::LinuxAppImage => "AppImage",
+            Self::LinuxTarball => "Tarball Archive",
+            Self::LinuxDeb => "Debian (.deb)",
+            Self::LinuxRpm => "RPM (.rpm)",
+            Self::PortableBinary => "Portable Binary",
         }
     }
 
     pub fn is_portable(self) -> bool {
-        matches!(self, Self::PortableExe | Self::PortableZip)
+        matches!(
+            self,
+            Self::PortableExe
+                | Self::PortableZip
+                | Self::MacosDmg
+                | Self::MacosAppZip
+                | Self::LinuxAppImage
+                | Self::LinuxTarball
+                | Self::PortableBinary
+        )
     }
 
     pub fn is_setup_installer(self) -> bool {
         matches!(self, Self::NsisInstaller | Self::MsiInstaller)
+    }
+
+    pub fn is_community_allowed_for(self, os: TargetOs) -> bool {
+        match os {
+            TargetOs::Windows => matches!(self, Self::NsisInstaller | Self::MsiInstaller),
+            TargetOs::Macos => matches!(self, Self::MacosDmg | Self::MacosAppZip | Self::MacosPkg),
+            TargetOs::Linux => matches!(
+                self,
+                Self::LinuxAppImage | Self::LinuxTarball | Self::LinuxDeb | Self::LinuxRpm
+            ),
+        }
+    }
+
+    pub fn is_valid_for_os(self, os: TargetOs) -> bool {
+        if matches!(self, Self::Auto | Self::PortableBinary) {
+            return true;
+        }
+        match os {
+            TargetOs::Windows => matches!(
+                self,
+                Self::PortableExe | Self::PortableZip | Self::NsisInstaller | Self::MsiInstaller
+            ),
+            TargetOs::Macos => {
+                matches!(self, Self::MacosDmg | Self::MacosAppZip | Self::MacosPkg)
+            }
+            TargetOs::Linux => matches!(
+                self,
+                Self::LinuxAppImage | Self::LinuxTarball | Self::LinuxDeb | Self::LinuxRpm
+            ),
+        }
+    }
+
+    pub fn available_for_os(os: TargetOs) -> &'static [Self] {
+        match os {
+            TargetOs::Windows => &[
+                Self::Auto,
+                Self::PortableExe,
+                Self::PortableZip,
+                Self::NsisInstaller,
+                Self::MsiInstaller,
+            ],
+            TargetOs::Macos => &[
+                Self::Auto,
+                Self::MacosDmg,
+                Self::MacosAppZip,
+                Self::MacosPkg,
+                Self::PortableBinary,
+            ],
+            TargetOs::Linux => &[
+                Self::Auto,
+                Self::LinuxAppImage,
+                Self::LinuxTarball,
+                Self::PortableBinary,
+                Self::LinuxDeb,
+                Self::LinuxRpm,
+            ],
+        }
     }
 }
 
@@ -176,6 +377,8 @@ pub enum AppSource {
         install_kind: InstallKind,
         #[serde(default)]
         silent_args: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        platforms: BTreeMap<TargetOs, PlatformSourceConfig>,
     },
 }
 
@@ -184,6 +387,113 @@ impl AppSource {
         match self {
             Self::GithubRelease { repo, .. } => repo,
         }
+    }
+
+    /// Resolves the effective installer config for `os`.
+    ///
+    /// Legacy v1 Community entries without `platforms` are treated as Windows-only so non-Windows
+    /// users do not see dead Install buttons. Personal apps gracefully fall back to `Auto`.
+    pub fn resolve_for_os(&self, os: TargetOs, is_community: bool) -> Option<PlatformSourceConfig> {
+        let Self::GithubRelease {
+            asset_patterns,
+            exclude_patterns,
+            checksum_patterns,
+            executable,
+            install_kind,
+            silent_args,
+            platforms,
+            ..
+        } = self;
+
+        if !platforms.is_empty() {
+            if let Some(cfg) = platforms.get(&os) {
+                return Some(cfg.clone());
+            }
+            if !is_community
+                && os == TargetOs::Windows
+                && (!asset_patterns.is_empty() || install_kind.is_valid_for_os(os))
+            {
+                return Some(PlatformSourceConfig {
+                    asset_patterns: asset_patterns.clone(),
+                    exclude_patterns: exclude_patterns.clone(),
+                    checksum_patterns: checksum_patterns.clone(),
+                    executable: executable.clone(),
+                    install_kind: *install_kind,
+                    silent_args: silent_args.clone(),
+                });
+            }
+            if is_community {
+                if install_kind.is_community_allowed_for(os) && !asset_patterns.is_empty() {
+                    return Some(PlatformSourceConfig {
+                        asset_patterns: asset_patterns.clone(),
+                        exclude_patterns: exclude_patterns.clone(),
+                        checksum_patterns: checksum_patterns.clone(),
+                        executable: executable.clone(),
+                        install_kind: *install_kind,
+                        silent_args: silent_args.clone(),
+                    });
+                }
+                return None;
+            }
+            // Personal app without explicit entry for this OS: auto-detect from release assets.
+            return Some(PlatformSourceConfig {
+                asset_patterns: Vec::new(),
+                exclude_patterns: Vec::new(),
+                checksum_patterns: if checksum_patterns.is_empty() {
+                    vec!["*.sha256".into(), "*checksum*".into()]
+                } else {
+                    checksum_patterns.clone()
+                },
+                executable: None,
+                install_kind: InstallKind::Auto,
+                silent_args: None,
+            });
+        }
+
+        if is_community {
+            if install_kind.is_community_allowed_for(os) {
+                return Some(PlatformSourceConfig {
+                    asset_patterns: asset_patterns.clone(),
+                    exclude_patterns: exclude_patterns.clone(),
+                    checksum_patterns: checksum_patterns.clone(),
+                    executable: executable.clone(),
+                    install_kind: *install_kind,
+                    silent_args: silent_args.clone(),
+                });
+            }
+            return None;
+        }
+
+        if install_kind.is_valid_for_os(os) {
+            Some(PlatformSourceConfig {
+                asset_patterns: asset_patterns.clone(),
+                exclude_patterns: exclude_patterns.clone(),
+                checksum_patterns: checksum_patterns.clone(),
+                executable: executable.clone(),
+                install_kind: *install_kind,
+                silent_args: silent_args.clone(),
+            })
+        } else {
+            Some(PlatformSourceConfig {
+                asset_patterns: Vec::new(),
+                exclude_patterns: Vec::new(),
+                checksum_patterns: if checksum_patterns.is_empty() {
+                    vec!["*.sha256".into(), "*checksum*".into()]
+                } else {
+                    checksum_patterns.clone()
+                },
+                executable: None,
+                install_kind: InstallKind::Auto,
+                silent_args: None,
+            })
+        }
+    }
+
+    pub fn supported_oses(&self, is_community: bool) -> Vec<TargetOs> {
+        TargetOs::all()
+            .into_iter()
+            .filter(|&os| self.resolve_for_os(os, is_community).is_some())
+            .collect()
     }
 }
 
@@ -220,8 +530,10 @@ pub struct ReleaseInfo {
     pub detected_kind: InstallKind,
     #[serde(default)]
     pub total_downloads: u64,
+    #[serde(default, alias = "windows_assets")]
+    pub platform_assets: Vec<ReleaseAsset>,
     #[serde(default)]
-    pub windows_assets: Vec<ReleaseAsset>,
+    pub detected_oses: Vec<TargetOs>,
     #[serde(default)]
     pub etag: Option<String>,
     #[serde(default)]
@@ -263,11 +575,20 @@ pub struct ReadmeCacheEntry {
 }
 
 /// Privacy-safe export bundle containing only a user's personal "My Apps" entries.
+/// Compatible with both local import/export and Personal GitHub `shelf.json` Sync.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShelfExportBundle {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_schema_version")]
     pub version: u32,
+    #[serde(default)]
     pub exported_at_unix: u64,
     pub apps: Vec<CatalogApp>,
+}
+
+fn default_schema_version() -> u32 {
+    1
 }
 
 /// Persistent record for an installed application.
@@ -297,6 +618,16 @@ pub struct InstalledApp {
 
 fn default_true() -> bool {
     true
+}
+
+/// How much Shelf's UI may move.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionMode {
+    #[default]
+    System,
+    Reduced,
+    Full,
 }
 
 /// Appearance mode preference for Shelf's UI.
@@ -372,8 +703,10 @@ impl WindowPlacement {
 #[serde(default)]
 pub struct ShelfConfig {
     pub catalog_url: Option<String>,
+    #[serde(default)]
+    pub personal_shelf_url: Option<String>,
     pub apps_dir: Option<PathBuf>,
-    /// Never serialized to `config.json`; persisted encrypted via Windows DPAPI in `secrets.dpapi`.
+    /// Never serialized to `config.json`; persisted via OS-native secure storage (DPAPI / Keychain / Secret Service).
     #[serde(skip_serializing, default)]
     pub github_token: Option<String>,
     pub custom_apps: Vec<CatalogApp>,
@@ -385,6 +718,8 @@ pub struct ShelfConfig {
     pub shelf_self_repo: Option<String>,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub motion_mode: MotionMode,
     #[serde(default = "default_true")]
     pub notify_on_updates: bool,
     #[serde(default)]
@@ -399,6 +734,7 @@ impl Default for ShelfConfig {
     fn default() -> Self {
         Self {
             catalog_url: None,
+            personal_shelf_url: None,
             apps_dir: None,
             github_token: None,
             custom_apps: Vec::new(),
@@ -408,6 +744,7 @@ impl Default for ShelfConfig {
             create_start_menu_shortcuts: true,
             shelf_self_repo: None,
             theme_mode: ThemeMode::System,
+            motion_mode: MotionMode::System,
             notify_on_updates: true,
             window_placement: WindowPlacement::default(),
             view_mode: SavedViewMode::Grid,
@@ -596,13 +933,25 @@ pub fn format_compact_count(n: u64) -> String {
     }
 }
 
-/// Extract YYYY-MM-DD from an ISO-8601 timestamp string.
+/// Turn an ISO-8601 timestamp into a short date such as "Dec 25, 2026".
+/// Anything that isn't a plain date comes back as its first ten characters.
 pub fn format_short_date(iso: &str) -> String {
-    let trimmed = iso.trim();
-    if let Some((date_part, _)) = trimmed.split_once('T') {
-        return date_part.to_string();
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let date: String = iso.trim().chars().take(10).collect();
+    let parts: Vec<&str> = date.split('-').collect();
+    if let [year, month, day] = parts[..]
+        && let (Ok(year), Ok(month), Ok(day)) = (
+            year.parse::<u16>(),
+            month.parse::<usize>(),
+            day.parse::<u8>(),
+        )
+        && let Some(name) = month.checked_sub(1).and_then(|m| MONTHS.get(m))
+    {
+        return format!("{name} {day}, {year}");
     }
-    trimmed.chars().take(10).collect()
+    date
 }
 
 fn is_windows_reserved_stem(s: &str) -> bool {
@@ -865,6 +1214,29 @@ pub fn validate_relative_icon_path(raw: &str) -> Result<&str, String> {
     Ok(raw)
 }
 
+fn validate_manifest_installer(inst: &ShelfManifestInstaller, os: TargetOs) -> Result<(), String> {
+    if !inst.install_kind.is_community_allowed_for(os) {
+        return Err(format!(
+            "Community manifest install_kind {:?} is not allowed for {}",
+            inst.install_kind,
+            os.label()
+        ));
+    }
+    if inst.asset_patterns.is_empty() || inst.asset_patterns.iter().any(|p| p.trim().is_empty()) {
+        return Err(format!(
+            "Manifest installer.asset_patterns for {} must contain at least one non-empty pattern",
+            os.label()
+        ));
+    }
+    validate_filename(&inst.executable)?;
+    if let Some(args) = &inst.silent_args {
+        for arg in args {
+            validate_silent_arg(arg)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validates a repository-root `shelf.json` manifest against the unified Community standard.
 pub fn validate_shelf_manifest(manifest: &ShelfManifest) -> Result<(), String> {
     if manifest.schema_version != 1 {
@@ -905,23 +1277,14 @@ pub fn validate_shelf_manifest(manifest: &ShelfManifest) -> Result<(), String> {
         super::github::validate_https_url(homepage)?;
     }
 
-    let inst = &manifest.installer;
-    if !inst.install_kind.is_setup_installer() {
-        return Err(format!(
-            "Community manifest install_kind must be nsis_installer or msi_installer, got {:?}",
-            inst.install_kind
-        ));
+    if manifest.installer.is_none() && manifest.platforms.is_empty() {
+        return Err("Manifest must define 'installer' or at least one entry in 'platforms'".into());
     }
-    if inst.asset_patterns.is_empty()
-        || inst.asset_patterns.iter().any(|p| p.trim().is_empty())
-    {
-        return Err("Manifest installer.asset_patterns must contain at least one non-empty pattern".into());
+    if let Some(inst) = &manifest.installer {
+        validate_manifest_installer(inst, TargetOs::Windows)?;
     }
-    validate_filename(&inst.executable)?;
-    if let Some(args) = &inst.silent_args {
-        for arg in args {
-            validate_silent_arg(arg)?;
-        }
+    for (&os, inst) in &manifest.platforms {
+        validate_manifest_installer(inst, os)?;
     }
     Ok(())
 }
@@ -933,6 +1296,7 @@ pub fn validate_catalog_app(app: &CatalogApp) -> Result<(), String> {
         repo,
         executable,
         silent_args,
+        platforms,
         ..
     } = &app.source;
     validate_repo_slug(repo)?;
@@ -944,9 +1308,59 @@ pub fn validate_catalog_app(app: &CatalogApp) -> Result<(), String> {
             validate_silent_arg(arg)?;
         }
     }
+    for (&os, cfg) in platforms {
+        if !cfg.install_kind.is_valid_for_os(os) {
+            return Err(format!(
+                "Invalid install_kind {:?} for {}",
+                cfg.install_kind,
+                os.label()
+            ));
+        }
+        if let Some(exe) = cfg.executable.as_deref().filter(|s| !s.is_empty()) {
+            validate_filename(exe)?;
+        }
+        if let Some(args) = &cfg.silent_args {
+            for arg in args {
+                validate_silent_arg(arg)?;
+            }
+        }
+    }
     if let Some(icon_url) = app.icon_url.as_deref().filter(|u| !u.trim().is_empty()) {
         super::github::validate_https_url(icon_url)?;
     }
+    Ok(())
+}
+
+fn validate_community_platform_config(
+    app_id: &str,
+    os: TargetOs,
+    asset_patterns: &[String],
+    executable: Option<&str>,
+    install_kind: InstallKind,
+) -> Result<(), String> {
+    if !install_kind.is_community_allowed_for(os) {
+        return Err(format!(
+            "Community app {app_id} install_kind {:?} is not allowed for {}",
+            install_kind,
+            os.label()
+        ));
+    }
+    if asset_patterns.is_empty() || asset_patterns.iter().any(|p| p.trim().is_empty()) {
+        return Err(format!(
+            "Community app {app_id} ({}) must specify at least one non-empty asset_patterns entry",
+            os.label()
+        ));
+    }
+    let exe = executable
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Community app {app_id} ({}) must specify an executable filename",
+                os.label()
+            )
+        })?;
+    validate_filename(exe)?;
     Ok(())
 }
 
@@ -994,26 +1408,28 @@ pub fn validate_community_app(app: &CatalogApp) -> Result<(), String> {
         asset_patterns,
         executable,
         install_kind,
+        platforms,
         ..
     } = &app.source;
-    if !install_kind.is_setup_installer() {
-        return Err(format!(
-            "Community app {} must use nsis_installer or msi_installer (got {:?})",
-            app.id, install_kind
-        ));
+    if platforms.is_empty() {
+        validate_community_platform_config(
+            &app.id,
+            TargetOs::Windows,
+            asset_patterns,
+            executable.as_deref(),
+            *install_kind,
+        )?;
+    } else {
+        for (&os, cfg) in platforms {
+            validate_community_platform_config(
+                &app.id,
+                os,
+                &cfg.asset_patterns,
+                cfg.executable.as_deref(),
+                cfg.install_kind,
+            )?;
+        }
     }
-    if asset_patterns.is_empty() || asset_patterns.iter().any(|p| p.trim().is_empty()) {
-        return Err(format!(
-            "Community app {} must specify at least one non-empty asset_patterns entry",
-            app.id
-        ));
-    }
-    let exe = executable
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Community app {} must specify an executable filename", app.id))?;
-    validate_filename(exe)?;
     Ok(())
 }
 
@@ -1059,6 +1475,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_dates_are_readable_and_survive_bad_input() {
+        assert_eq!(format_short_date("2026-12-05T10:00:00Z"), "Dec 5, 2026");
+        assert_eq!(format_short_date("2026-01-31"), "Jan 31, 2026");
+        assert_eq!(format_short_date("2026-13-01"), "2026-13-01");
+        assert_eq!(format_short_date("soon"), "soon");
+        assert_eq!(format_short_date(""), "");
+    }
+
+    #[test]
     fn parses_various_semver_tags() {
         assert_eq!(
             parse_semver_loose("v0.15.1"),
@@ -1073,7 +1498,9 @@ mod tests {
             Some(semver::Version::new(1, 4, 0))
         );
         assert_eq!(
-            parse_semver_loose("release-2.1.0-rc.1").unwrap().to_string(),
+            parse_semver_loose("release-2.1.0-rc.1")
+                .unwrap()
+                .to_string(),
             "2.1.0-rc.1"
         );
         assert_eq!(
@@ -1099,7 +1526,7 @@ mod tests {
         assert_eq!(format_compact_count(1_540), "1.5k");
         assert_eq!(format_compact_count(125_400), "125.4k");
         assert_eq!(format_compact_count(2_350_000), "2.4m");
-        assert_eq!(format_short_date("2026-11-12T18:30:00Z"), "2026-11-12");
+        assert_eq!(format_short_date("2026-11-12T18:30:00Z"), "Nov 12, 2026");
     }
 
     #[test]
@@ -1245,14 +1672,15 @@ mod tests {
             accent: "#58A6FF".into(),
             icon: "assets/icon.png".into(),
             homepage: Some("https://example.com".into()),
-            installer: ShelfManifestInstaller {
+            installer: Some(ShelfManifestInstaller {
                 asset_patterns: vec!["*windows-x64-setup.exe".into()],
                 exclude_patterns: vec!["*arm64*".into()],
                 checksum_patterns: vec!["*.sha256".into()],
                 executable: "mytool.exe".into(),
                 install_kind: InstallKind::NsisInstaller,
                 silent_args: Some(vec!["/VERYSILENT".into()]),
-            },
+            }),
+            platforms: BTreeMap::new(),
         };
         let app = manifest.into_catalog_app("owner/my-tool", "owner").unwrap();
         assert_eq!(app.id, "my-tool");
@@ -1278,11 +1706,16 @@ mod tests {
         }
 
         let mut portable_manifest = manifest.clone();
-        portable_manifest.installer.install_kind = InstallKind::PortableZip;
+        portable_manifest.installer.as_mut().unwrap().install_kind = InstallKind::PortableZip;
         assert!(validate_shelf_manifest(&portable_manifest).is_err());
 
         let mut empty_patterns = manifest;
-        empty_patterns.installer.asset_patterns.clear();
+        empty_patterns
+            .installer
+            .as_mut()
+            .unwrap()
+            .asset_patterns
+            .clear();
         assert!(validate_shelf_manifest(&empty_patterns).is_err());
     }
 
@@ -1305,8 +1738,10 @@ mod tests {
                 executable: Some("clip.exe".into()),
                 install_kind: InstallKind::NsisInstaller,
                 silent_args: None,
+                platforms: BTreeMap::new(),
             },
             user_added: false,
+            from_personal_sync: false,
         };
         let overlap = Catalog {
             version: 1,
@@ -1350,7 +1785,8 @@ mod tests {
 
     #[test]
     fn theme_mode_defaults_to_system_and_round_trips() {
-        let legacy: ShelfConfig = serde_json::from_str(r#"{"enable_community_apps":true}"#).unwrap();
+        let legacy: ShelfConfig =
+            serde_json::from_str(r#"{"enable_community_apps":true}"#).unwrap();
         assert_eq!(legacy.theme_mode, ThemeMode::System);
 
         for (mode, expected_json) in [

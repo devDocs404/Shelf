@@ -30,7 +30,14 @@ from jsonschema import Draft7Validator
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "catalog" / "schema.json"
 MANIFEST_SCHEMA_PATH = ROOT / "catalog" / "manifest-schema.json"
+PERSONAL_SCHEMA_PATH = ROOT / "catalog" / "personal-shelf-schema.json"
 CATALOG_PATH = ROOT / "catalog" / "community.json"
+
+ALLOWED_KINDS_BY_OS = {
+    "windows": ("nsis_installer", "msi_installer"),
+    "macos": ("macos_dmg", "macos_app_zip", "macos_pkg"),
+    "linux": ("linux_appimage", "linux_tarball", "linux_deb", "linux_rpm"),
+}
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_ICON_BYTES = 512 * 1024
@@ -47,10 +54,12 @@ def load_json(path: Path) -> Any:
 def validate_offline() -> tuple[dict[str, Any], dict[str, Any]]:
     schema = load_json(SCHEMA_PATH)
     manifest_schema = load_json(MANIFEST_SCHEMA_PATH)
+    personal_schema = load_json(PERSONAL_SCHEMA_PATH)
     data = load_json(CATALOG_PATH)
 
     Draft7Validator.check_schema(schema)
     Draft7Validator.check_schema(manifest_schema)
+    Draft7Validator.check_schema(personal_schema)
 
     validator = Draft7Validator(schema)
     errors = sorted(validator.iter_errors(data), key=lambda e: list(e.absolute_path))
@@ -79,13 +88,24 @@ def validate_offline() -> tuple[dict[str, Any], dict[str, Any]]:
             assert homepage.startswith("https://"), f"{app_id}.homepage must use https://"
 
         src = app["source"]
-        assert src["install_kind"] in ("nsis_installer", "msi_installer"), (
+        assert src["install_kind"] in ALLOWED_KINDS_BY_OS["windows"], (
             f"{app_id}.source.install_kind must be nsis_installer or msi_installer"
         )
         assert len(src["asset_patterns"]) > 0, (
             f"{app_id}.source.asset_patterns must be non-empty"
         )
         assert src["executable"].strip(), f"{app_id}.source.executable must be non-empty"
+        for os_name, pcfg in src.get("platforms", {}).items():
+            allowed = ALLOWED_KINDS_BY_OS.get(os_name, ())
+            assert pcfg["install_kind"] in allowed, (
+                f"{app_id}.source.platforms.{os_name}.install_kind must be one of {allowed}"
+            )
+            assert len(pcfg["asset_patterns"]) > 0, (
+                f"{app_id}.source.platforms.{os_name}.asset_patterns must be non-empty"
+            )
+            assert pcfg["executable"].strip(), (
+                f"{app_id}.source.platforms.{os_name}.executable must be non-empty"
+            )
 
     seen_removed: set[str] = set()
     for removed in data.get("removed_apps", []):
@@ -192,25 +212,30 @@ def validate_app_live(
 
     release = json.loads(r_body.decode("utf-8"))
     asset_names = [a["name"].lower() for a in release.get("assets", [])]
-    excludes = src.get("exclude_patterns", [])
-    matching_installers = [
-        name
-        for name in asset_names
-        if matches_any(name, src["asset_patterns"]) and not matches_any(name, excludes)
-    ]
-    if not matching_installers:
-        errors.append(
-            f"{app_id}: latest release has no asset matching {src['asset_patterns']} "
-            f"(excluding {excludes})"
-        )
-
-    checksum_patterns = src.get("checksum_patterns", [])
-    if checksum_patterns:
-        matching_checksums = [name for name in asset_names if matches_any(name, checksum_patterns)]
-        if not matching_checksums:
+    checks = [("windows", src)]
+    for os_name, pcfg in src.get("platforms", {}).items():
+        checks.append((os_name, pcfg))
+    for label, cfg in checks:
+        excludes = cfg.get("exclude_patterns", [])
+        matching_installers = [
+            name
+            for name in asset_names
+            if matches_any(name, cfg["asset_patterns"]) and not matches_any(name, excludes)
+        ]
+        if not matching_installers:
             errors.append(
-                f"{app_id}: latest release has no checksum asset matching {checksum_patterns}"
+                f"{app_id} ({label}): latest release has no asset matching {cfg['asset_patterns']} "
+                f"(excluding {excludes})"
             )
+        checksum_patterns = cfg.get("checksum_patterns", [])
+        if checksum_patterns:
+            matching_checksums = [
+                name for name in asset_names if matches_any(name, checksum_patterns)
+            ]
+            if not matching_checksums:
+                errors.append(
+                    f"{app_id} ({label}): latest release has no checksum asset matching {checksum_patterns}"
+                )
 
     return errors
 

@@ -1,9 +1,10 @@
 use super::model::{
     AppSource, CatalogApp, InstallKind, ReadmeCacheEntry, ReleaseAsset, ReleaseInfo, RepoMetadata,
-    ShelfManifest, normalize_version_string, unix_now, validate_shelf_manifest,
+    ShelfManifest, TargetOs, normalize_version_string, unix_now, validate_shelf_manifest,
 };
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -43,16 +44,6 @@ impl RepoFetchOutcome {
 pub enum ReadmeFetchOutcome {
     Updated(Option<ReadmeCacheEntry>),
     NotModified(ReadmeCacheEntry),
-}
-
-/// Clean parsed block from README or release notes markdown for native GPUI rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MdBlock {
-    Heading { level: u8, text: String },
-    Paragraph(String),
-    Bullet(String),
-    Blockquote(String),
-    CodeBlock(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -332,15 +323,137 @@ struct GhCreatedIssue {
     html_url: String,
 }
 
+/// Result of pre-flighting a Community app request against the GitHub API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunityRequestPreflight {
+    pub repo: String,
+    pub license_spdx: String,
+    pub has_shelf_manifest: bool,
+    pub manifest_error: Option<String>,
+    pub detected_oses: Vec<TargetOs>,
+    pub latest_tag: Option<String>,
+}
+
+/// Verifies a repository meets basic public/license/release requirements before opening a Community request.
+pub fn preflight_community_request(
+    repo: &str,
+    requested_oses: &[TargetOs],
+    token: &str,
+) -> Result<CommunityRequestPreflight, String> {
+    if requested_oses.is_empty() {
+        return Err("Select at least one target platform".into());
+    }
+    let slug = normalize_repo_slug(repo)?;
+    let agent = build_api_agent();
+    let tok = (!token.trim().is_empty()).then_some(token.trim());
+    let url = format!("https://api.github.com/repos/{slug}");
+    let (status, _, body) = call_github_json(&agent, &url, None, tok)?;
+    if status != 200 {
+        return Err(format_github_error(status, &slug, &body));
+    }
+
+    #[derive(Deserialize)]
+    struct PreflightRepo {
+        full_name: String,
+        #[serde(default)]
+        private: bool,
+        #[serde(default)]
+        license: Option<GhLicense>,
+    }
+
+    let gh_repo: PreflightRepo = serde_json::from_str(&body)
+        .map_err(|e| format!("Failed parsing repository metadata for {slug}: {e}"))?;
+    if gh_repo.private {
+        return Err(format!(
+            "{} is a private repository. Community apps must be public open-source repos.",
+            gh_repo.full_name
+        ));
+    }
+    let license_spdx = gh_repo
+        .license
+        .and_then(|l| l.spdx_id)
+        .filter(|id| !id.trim().is_empty() && id != "NOASSERTION")
+        .ok_or_else(|| {
+            format!(
+                "{} has no recognized open-source SPDX license. Add a LICENSE file before requesting.",
+                gh_repo.full_name
+            )
+        })?;
+
+    let (has_shelf_manifest, manifest_error) =
+        match fetch_repo_manifest_with_agent(&agent, &gh_repo.full_name, tok) {
+            Ok(Some(_)) => (true, None),
+            Ok(None) => (false, None),
+            Err(err) => (true, Some(err)),
+        };
+
+    let auto_source = AppSource::GithubRelease {
+        repo: gh_repo.full_name.clone(),
+        asset_patterns: Vec::new(),
+        exclude_patterns: Vec::new(),
+        checksum_patterns: Vec::new(),
+        executable: None,
+        install_kind: InstallKind::Auto,
+        silent_args: None,
+        platforms: BTreeMap::new(),
+    };
+    let release = fetch_latest_release_with_agent(&agent, &auto_source, None, tok)
+        .ok()
+        .map(ReleaseFetchOutcome::into_info);
+    let Some(rel) = release else {
+        return Err(format!(
+            "{} has no published GitHub releases yet.",
+            gh_repo.full_name
+        ));
+    };
+
+    let detected_oses = rel.detected_oses.clone();
+    let matched_any = requested_oses.iter().any(|os| detected_oses.contains(os));
+    if !matched_any {
+        let wanted = requested_oses
+            .iter()
+            .map(|o| o.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let found = if detected_oses.is_empty() {
+            "none".to_string()
+        } else {
+            detected_oses
+                .iter()
+                .map(|o| o.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(format!(
+            "Latest release ({}) has no matching packages for {wanted} (detected: {found}).",
+            rel.tag_name
+        ));
+    }
+
+    Ok(CommunityRequestPreflight {
+        repo: gh_repo.full_name,
+        license_spdx,
+        has_shelf_manifest,
+        manifest_error,
+        detected_oses,
+        latest_tag: Some(rel.tag_name),
+    })
+}
+
 /// Validates inputs and builds the JSON payload for an in-app Community request issue.
 pub fn build_community_request_payload(
     app_name: &str,
     repo: &str,
     notes: &str,
+    target_oses: &[TargetOs],
+    preflight: Option<&CommunityRequestPreflight>,
 ) -> Result<serde_json::Value, String> {
     let clean_name = app_name.trim();
     if clean_name.is_empty() {
         return Err("App name is required".into());
+    }
+    if target_oses.is_empty() {
+        return Err("Select at least one target platform".into());
     }
     let slug = normalize_repo_slug(repo)?;
     let repo_url = format!("https://github.com/{slug}");
@@ -349,9 +462,37 @@ pub fn build_community_request_payload(
     } else {
         notes.trim().to_string()
     };
-    let body = format!(
-        "### App name\n{clean_name}\n\n### GitHub repository\n{repo_url}\n\n### Why should this app be added?\n{notes_text}"
+    let platforms_text = target_oses
+        .iter()
+        .map(|os| os.label())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut body = format!(
+        "### App name\n{clean_name}\n\n### GitHub repository\n{repo_url}\n\n### Target platforms\n{platforms_text}\n\n### Why should this app be added?\n{notes_text}"
     );
+    if let Some(pf) = preflight {
+        let detected = if pf.detected_oses.is_empty() {
+            "None".to_string()
+        } else {
+            pf.detected_oses
+                .iter()
+                .map(|o| o.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let manifest_status = match (pf.has_shelf_manifest, pf.manifest_error.as_deref()) {
+            (true, None) => "Valid `shelf.json` detected",
+            (true, Some(_)) => "`shelf.json` present (needs fixes)",
+            (false, _) => "No `shelf.json` yet",
+        };
+        let tag = pf.latest_tag.as_deref().unwrap_or("unknown");
+        body.push_str(&format!(
+            "\n\n### Automated pre-check\n- License: `{}`\n- Latest release: `{tag}`\n- Detected platform assets: {detected}\n- Manifest: {manifest_status}",
+            pf.license_spdx
+        ));
+    }
+
     Ok(serde_json::json!({
         "title": format!("[Request]: {clean_name}"),
         "body": body,
@@ -364,9 +505,11 @@ pub fn create_community_app_request(
     app_name: &str,
     repo: &str,
     notes: &str,
+    target_oses: &[TargetOs],
+    preflight: Option<&CommunityRequestPreflight>,
     token: &str,
 ) -> Result<CreatedIssue, String> {
-    let payload = build_community_request_payload(app_name, repo, notes)?;
+    let payload = build_community_request_payload(app_name, repo, notes, target_oses, preflight)?;
     post_shelf_issue(&payload, token)
 }
 
@@ -693,12 +836,15 @@ fn build_release_info(
         .collect();
 
     let total_downloads: u64 = assets.iter().map(|a| a.download_count).sum();
-    let (selected_asset, detected_kind) = select_best_windows_asset(&assets, source, host_arch());
-    let windows_assets = collect_windows_assets(&assets, source, host_arch(), selected_asset.as_ref());
-    let checksum_asset =
-        selected_asset
-            .as_ref()
-            .and_then(|selected| select_checksum_asset(&assets, selected, source));
+    let current_os = TargetOs::current();
+    let arch = host_arch();
+    let (selected_asset, detected_kind) = select_best_asset(&assets, source, current_os, arch);
+    let platform_assets =
+        collect_platform_assets(&assets, source, current_os, arch, selected_asset.as_ref());
+    let detected_oses = detect_available_oses(&assets);
+    let checksum_asset = selected_asset
+        .as_ref()
+        .and_then(|selected| select_checksum_asset(&assets, selected, source));
 
     let version = normalize_version_string(&gh.tag_name);
 
@@ -713,7 +859,8 @@ fn build_release_info(
         checksum_asset,
         detected_kind,
         total_downloads,
-        windows_assets,
+        platform_assets,
+        detected_oses,
         etag,
         checked_at_unix: unix_now(),
     }
@@ -787,8 +934,8 @@ pub fn fetch_repo_manifest_with_agent(
     if status != 200 {
         return Err(format_github_error(status, &slug, &body));
     }
-    let manifest: ShelfManifest = serde_json::from_str(&body)
-        .map_err(|e| format!("Invalid shelf.json in {slug}: {e}"))?;
+    let manifest: ShelfManifest =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid shelf.json in {slug}: {e}"))?;
     validate_shelf_manifest(&manifest)?;
     Ok(Some(manifest))
 }
@@ -829,6 +976,7 @@ pub fn probe_repo(
                 executable: None,
                 install_kind: InstallKind::Auto,
                 silent_args: None,
+                platforms: BTreeMap::new(),
             };
             let homepage = gh_repo
                 .homepage
@@ -851,6 +999,7 @@ pub fn probe_repo(
                 homepage,
                 source,
                 user_added: true,
+                from_personal_sync: false,
             }
         }
     };
@@ -863,28 +1012,52 @@ pub fn probe_repo(
     Ok((app, release, meta))
 }
 
+/// Detects which operating systems have at least one installable asset in `assets` (any arch).
+pub fn detect_available_oses(assets: &[ReleaseAsset]) -> Vec<TargetOs> {
+    TargetOs::all()
+        .into_iter()
+        .filter(|&os| {
+            assets.iter().any(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                !is_non_installable_or_other_os(&lower, os)
+                    && infer_kind(&lower, InstallKind::Auto, os).is_some()
+            })
+        })
+        .collect()
+}
+
 /// Selects the best Windows installer or portable asset from a GitHub release.
 pub fn select_best_windows_asset(
     assets: &[ReleaseAsset],
     source: &AppSource,
     arch: &str,
 ) -> (Option<ReleaseAsset>, InstallKind) {
-    let AppSource::GithubRelease {
-        asset_patterns,
-        exclude_patterns,
-        install_kind,
-        ..
-    } = source;
+    select_best_asset(assets, source, TargetOs::Windows, arch)
+}
+
+/// Selects the best installer or portable asset for `(os, arch)` from a GitHub release.
+pub fn select_best_asset(
+    assets: &[ReleaseAsset],
+    source: &AppSource,
+    os: TargetOs,
+    arch: &str,
+) -> (Option<ReleaseAsset>, InstallKind) {
+    let Some(cfg) = source.resolve_for_os(os, false) else {
+        return (None, InstallKind::Auto);
+    };
+    let asset_patterns = &cfg.asset_patterns;
+    let exclude_patterns = &cfg.exclude_patterns;
+    let install_kind = cfg.install_kind;
 
     let mut best: Option<(i32, &ReleaseAsset, InstallKind)> = None;
 
     for asset in assets {
         let lower = asset.name.to_ascii_lowercase();
 
-        if is_non_installable_or_other_os(&lower) {
+        if is_non_installable_or_other_os(&lower, os) {
             continue;
         }
-        if !matches_architecture(&lower, arch) {
+        if !matches_architecture(&lower, arch, os) {
             continue;
         }
         if exclude_patterns
@@ -894,7 +1067,7 @@ pub fn select_best_windows_asset(
             continue;
         }
 
-        let Some(kind) = infer_kind(&lower, *install_kind) else {
+        let Some(kind) = infer_kind(&lower, install_kind, os) else {
             continue;
         };
 
@@ -908,28 +1081,58 @@ pub fn select_best_windows_asset(
             {
                 score += 10_000 - (idx as i32 * 250);
             } else {
-                // Keep non-matching Windows assets as low-priority fallback only when kind is Auto.
-                if *install_kind != InstallKind::Auto {
+                if install_kind != InstallKind::Auto {
                     continue;
                 }
                 score -= 500;
             }
         }
 
-        // Preference order when Auto: portable zip/exe > setup exe > msi.
+        // Preference order when Auto (per-user zero-root packages prioritized).
         score += match kind {
             InstallKind::PortableZip => 500,
             InstallKind::PortableExe => 450,
             InstallKind::NsisInstaller => 250,
             InstallKind::MsiInstaller => 150,
+            InstallKind::MacosDmg => 500,
+            InstallKind::MacosAppZip => 460,
+            InstallKind::MacosPkg => 300,
+            InstallKind::LinuxAppImage => 520,
+            InstallKind::LinuxTarball => 440,
+            InstallKind::PortableBinary => match os {
+                TargetOs::Macos => 220,
+                TargetOs::Linux => 380,
+                TargetOs::Windows => 300,
+            },
+            InstallKind::LinuxDeb | InstallKind::LinuxRpm => 200,
             InstallKind::Auto => 0,
         };
 
         if lower.contains("portable") {
             score += 120;
         }
-        if lower.contains("win") || lower.contains("x64") || lower.contains("x86_64") {
-            score += 80;
+        match os {
+            TargetOs::Windows => {
+                if lower.contains("win") || lower.contains("x64") || lower.contains("x86_64") {
+                    score += 80;
+                }
+            }
+            TargetOs::Macos => {
+                if lower.contains("macos") || lower.contains("darwin") {
+                    score += 80;
+                }
+                if lower.contains(".app.") || lower.contains("app-") {
+                    score += 40;
+                }
+                if lower.contains("universal") || lower.contains("universal2") {
+                    score += 40;
+                }
+            }
+            TargetOs::Linux => {
+                if lower.contains("linux") {
+                    score += 80;
+                }
+            }
         }
         if matches_exact_arch_token(&lower, arch) {
             score += 60;
@@ -945,31 +1148,44 @@ pub fn select_best_windows_asset(
 
     match best {
         Some((_, asset, kind)) => (Some(asset.clone()), kind),
-        None => (None, *install_kind),
+        None => (None, install_kind),
     }
 }
 
 /// Collects all compatible Windows installable assets (selected asset placed first).
+#[allow(dead_code)]
 pub fn collect_windows_assets(
     assets: &[ReleaseAsset],
     source: &AppSource,
     arch: &str,
     selected: Option<&ReleaseAsset>,
 ) -> Vec<ReleaseAsset> {
-    let AppSource::GithubRelease {
-        exclude_patterns, ..
-    } = source;
+    collect_platform_assets(assets, source, TargetOs::Windows, arch, selected)
+}
+
+/// Collects all compatible installable assets for `(os, arch)` (selected asset placed first).
+pub fn collect_platform_assets(
+    assets: &[ReleaseAsset],
+    source: &AppSource,
+    os: TargetOs,
+    arch: &str,
+    selected: Option<&ReleaseAsset>,
+) -> Vec<ReleaseAsset> {
+    let exclude_patterns = source
+        .resolve_for_os(os, false)
+        .map(|c| c.exclude_patterns)
+        .unwrap_or_default();
 
     let mut list: Vec<ReleaseAsset> = assets
         .iter()
         .filter(|asset| {
             let lower = asset.name.to_ascii_lowercase();
-            !is_non_installable_or_other_os(&lower)
-                && matches_architecture(&lower, arch)
+            !is_non_installable_or_other_os(&lower, os)
+                && matches_architecture(&lower, arch, os)
                 && !exclude_patterns
                     .iter()
                     .any(|pat| glob_match::glob_match(&pat.to_ascii_lowercase(), &lower))
-                && (lower.ends_with(".zip") || lower.ends_with(".exe") || lower.ends_with(".msi"))
+                && infer_kind(&lower, InstallKind::Auto, os).is_some()
         })
         .cloned()
         .collect();
@@ -980,43 +1196,107 @@ pub fn collect_windows_assets(
     list
 }
 
-fn is_non_installable_or_other_os(lower: &str) -> bool {
-    const NON_INSTALL_EXTS: &[&str] = &[
+fn is_non_installable_or_other_os(lower: &str, os: TargetOs) -> bool {
+    const COMMON_NON_INSTALL_EXTS: &[&str] = &[
         ".sha256",
         ".sha512",
+        ".sha256sum",
         ".sig",
         ".asc",
         ".json",
         ".txt",
         ".md",
         ".blockmap",
-        ".dmg",
-        ".pkg",
-        ".appimage",
-        ".deb",
-        ".rpm",
-        ".tar.gz",
-        ".tar.xz",
-        ".tar.zst",
-        ".tgz",
+        ".sbom",
+        ".spdx",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".pem",
+        ".crt",
+        ".dwp",
+        ".pdb",
+        ".dsym",
     ];
-    if NON_INSTALL_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+    if COMMON_NON_INSTALL_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
         return true;
     }
 
-    const OTHER_OS_TOKENS: &[&str] = &["linux", "darwin", "macos", "osx", "ubuntu", "fedora"];
-    OTHER_OS_TOKENS.iter().any(|tok| lower.contains(tok))
+    match os {
+        TargetOs::Windows => {
+            const BAD_EXTS: &[&str] = &[
+                ".dmg",
+                ".pkg",
+                ".appimage",
+                ".deb",
+                ".rpm",
+                ".tar.gz",
+                ".tar.xz",
+                ".tar.zst",
+                ".tgz",
+                ".flatpak",
+                ".snap",
+            ];
+            const OTHER_OS_TOKENS: &[&str] = &[
+                "linux", "darwin", "macos", "osx", "ubuntu", "fedora", "debian", "freebsd",
+                "android",
+            ];
+            BAD_EXTS.iter().any(|ext| lower.ends_with(ext))
+                || OTHER_OS_TOKENS.iter().any(|tok| lower.contains(tok))
+        }
+        TargetOs::Macos => {
+            const BAD_EXTS: &[&str] = &[
+                ".exe",
+                ".msi",
+                ".msix",
+                ".appimage",
+                ".deb",
+                ".rpm",
+                ".flatpak",
+                ".snap",
+            ];
+            const OTHER_OS_TOKENS: &[&str] = &[
+                "windows", "win32", "win64", "win-", "_win", "linux", "ubuntu", "fedora", "debian",
+                "freebsd", "android",
+            ];
+            BAD_EXTS.iter().any(|ext| lower.ends_with(ext))
+                || OTHER_OS_TOKENS.iter().any(|tok| lower.contains(tok))
+        }
+        TargetOs::Linux => {
+            const BAD_EXTS: &[&str] = &[".exe", ".msi", ".msix", ".dmg", ".pkg"];
+            const OTHER_OS_TOKENS: &[&str] = &[
+                "windows", "win32", "win64", "win-", "_win", "darwin", "macos", "osx", "apple",
+                "freebsd", "android",
+            ];
+            BAD_EXTS.iter().any(|ext| lower.ends_with(ext))
+                || OTHER_OS_TOKENS.iter().any(|tok| lower.contains(tok))
+        }
+    }
 }
 
-fn matches_architecture(lower: &str, arch: &str) -> bool {
-    let is_arm_name =
-        lower.contains("arm64") || lower.contains("arm-64") || lower.contains("aarch64");
+fn matches_architecture(lower: &str, arch: &str, os: TargetOs) -> bool {
+    if os == TargetOs::Macos
+        && (lower.contains("universal") || lower.contains("universal2") || lower.contains("-all."))
+    {
+        return true;
+    }
+
+    let is_arm_name = lower.contains("arm64")
+        || lower.contains("arm-64")
+        || lower.contains("aarch64")
+        || lower.contains("apple-silicon");
     let is_x64_name = lower.contains("x86_64")
         || lower.contains("x86-64")
         || lower.contains("x64")
         || lower.contains("amd64")
         || lower.contains("win64");
-    let is_x86_only = (lower.contains("i686") || lower.contains("x86") || lower.contains("win32"))
+    let is_x86_only = (lower.contains("i686")
+        || lower.contains("i386")
+        || lower.contains("x86")
+        || lower.contains("win32"))
         && !is_x64_name
         && !is_arm_name;
 
@@ -1042,53 +1322,106 @@ fn matches_exact_arch_token(lower: &str, arch: &str) -> bool {
     }
 }
 
-fn infer_kind(lower: &str, configured: InstallKind) -> Option<InstallKind> {
-    match configured {
-        InstallKind::NsisInstaller => {
-            if lower.ends_with(".exe") {
-                Some(InstallKind::NsisInstaller)
-            } else if lower.ends_with(".msi") {
-                Some(InstallKind::MsiInstaller)
-            } else {
-                None
-            }
-        }
-        InstallKind::MsiInstaller => {
-            if lower.ends_with(".msi") {
-                Some(InstallKind::MsiInstaller)
-            } else {
-                None
-            }
-        }
-        InstallKind::PortableZip => {
-            if lower.ends_with(".zip") {
-                Some(InstallKind::PortableZip)
-            } else {
-                None
-            }
-        }
-        InstallKind::PortableExe => {
-            if lower.ends_with(".exe") {
-                Some(InstallKind::PortableExe)
-            } else {
-                None
-            }
-        }
-        InstallKind::Auto => {
-            if lower.ends_with(".msi") {
-                Some(InstallKind::MsiInstaller)
-            } else if lower.ends_with(".zip") {
-                Some(InstallKind::PortableZip)
-            } else if lower.ends_with(".exe") {
-                if lower.contains("setup") || lower.contains("installer") {
+fn is_tarball_ext(lower: &str) -> bool {
+    lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tar")
+}
+
+fn infer_kind(lower: &str, configured: InstallKind, os: TargetOs) -> Option<InstallKind> {
+    match os {
+        TargetOs::Windows => match configured {
+            InstallKind::NsisInstaller => {
+                if lower.ends_with(".exe") {
                     Some(InstallKind::NsisInstaller)
+                } else if lower.ends_with(".msi") {
+                    Some(InstallKind::MsiInstaller)
                 } else {
-                    Some(InstallKind::PortableExe)
+                    None
                 }
-            } else {
-                None
             }
-        }
+            InstallKind::MsiInstaller => {
+                lower.ends_with(".msi").then_some(InstallKind::MsiInstaller)
+            }
+            InstallKind::PortableZip => lower.ends_with(".zip").then_some(InstallKind::PortableZip),
+            InstallKind::PortableExe => lower.ends_with(".exe").then_some(InstallKind::PortableExe),
+            InstallKind::PortableBinary => {
+                lower.ends_with(".exe").then_some(InstallKind::PortableExe)
+            }
+            InstallKind::Auto => {
+                if lower.ends_with(".msi") {
+                    Some(InstallKind::MsiInstaller)
+                } else if lower.ends_with(".zip") {
+                    Some(InstallKind::PortableZip)
+                } else if lower.ends_with(".exe") {
+                    if lower.contains("setup") || lower.contains("installer") {
+                        Some(InstallKind::NsisInstaller)
+                    } else {
+                        Some(InstallKind::PortableExe)
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        TargetOs::Macos => match configured {
+            InstallKind::MacosDmg => lower.ends_with(".dmg").then_some(InstallKind::MacosDmg),
+            InstallKind::MacosPkg => lower.ends_with(".pkg").then_some(InstallKind::MacosPkg),
+            InstallKind::MacosAppZip => (lower.ends_with(".zip") || is_tarball_ext(lower))
+                .then_some(InstallKind::MacosAppZip),
+            InstallKind::PortableBinary => {
+                (!lower.ends_with(".dmg") && !lower.ends_with(".pkg") && !lower.contains('.'))
+                    .then_some(InstallKind::PortableBinary)
+            }
+            InstallKind::Auto => {
+                if lower.ends_with(".dmg") {
+                    Some(InstallKind::MacosDmg)
+                } else if lower.ends_with(".pkg") {
+                    Some(InstallKind::MacosPkg)
+                } else if lower.ends_with(".zip") || is_tarball_ext(lower) {
+                    Some(InstallKind::MacosAppZip)
+                } else if (lower.contains("macos") || lower.contains("darwin"))
+                    && !lower.contains('.')
+                {
+                    Some(InstallKind::PortableBinary)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        TargetOs::Linux => match configured {
+            InstallKind::LinuxAppImage => lower
+                .ends_with(".appimage")
+                .then_some(InstallKind::LinuxAppImage),
+            InstallKind::LinuxDeb => lower.ends_with(".deb").then_some(InstallKind::LinuxDeb),
+            InstallKind::LinuxRpm => lower.ends_with(".rpm").then_some(InstallKind::LinuxRpm),
+            InstallKind::LinuxTarball => (is_tarball_ext(lower) || lower.ends_with(".zip"))
+                .then_some(InstallKind::LinuxTarball),
+            InstallKind::PortableBinary => {
+                (!lower.ends_with(".deb") && !lower.ends_with(".rpm") && !lower.contains('.'))
+                    .then_some(InstallKind::PortableBinary)
+            }
+            InstallKind::Auto => {
+                if lower.ends_with(".appimage") {
+                    Some(InstallKind::LinuxAppImage)
+                } else if is_tarball_ext(lower) || lower.ends_with(".zip") {
+                    Some(InstallKind::LinuxTarball)
+                } else if lower.ends_with(".deb") {
+                    Some(InstallKind::LinuxDeb)
+                } else if lower.ends_with(".rpm") {
+                    Some(InstallKind::LinuxRpm)
+                } else if lower.contains("linux") && !lower.contains('.') {
+                    Some(InstallKind::PortableBinary)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
     }
 }
 
@@ -1293,9 +1626,19 @@ fn decode_and_resize_icon_with_limits(
     max_dim: u32,
     max_alloc: u64,
 ) -> Result<Vec<u8>, String> {
+    encode_png(&decode_within(bytes, max_dim, max_alloc, 96)?)
+}
+
+/// Decodes untrusted image bytes with hard limits and shrinks the result to fit `fit` pixels.
+fn decode_within(
+    bytes: &[u8],
+    max_dim: u32,
+    max_alloc: u64,
+    fit: u32,
+) -> Result<image::DynamicImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| format!("Failed detecting icon format: {e}"))?;
+        .map_err(|e| format!("Failed detecting image format: {e}"))?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_dim);
     limits.max_image_height = Some(max_dim);
@@ -1304,20 +1647,21 @@ fn decode_and_resize_icon_with_limits(
 
     let img = reader
         .decode()
-        .map_err(|e| format!("Failed decoding icon image: {e}"))?;
-    let resized = if img.width() > 96 || img.height() > 96 {
-        img.resize(96, 96, image::imageops::FilterType::Lanczos3)
+        .map_err(|e| format!("Failed decoding image: {e}"))?;
+    Ok(if img.width() > fit || img.height() > fit {
+        img.resize(fit, fit, image::imageops::FilterType::Lanczos3)
     } else {
         img
-    };
+    })
+}
 
+fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
     let mut out_bytes = Vec::new();
-    resized
-        .write_to(
-            &mut std::io::Cursor::new(&mut out_bytes),
-            image::ImageFormat::Png,
-        )
-        .map_err(|e| format!("Failed encoding PNG icon: {e}"))?;
+    img.write_to(
+        &mut std::io::Cursor::new(&mut out_bytes),
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| format!("Failed encoding PNG: {e}"))?;
     Ok(out_bytes)
 }
 
@@ -1326,378 +1670,87 @@ pub fn fetch_and_cache_icon_with_agent(
     icon_url: &str,
     dest_png: &Path,
 ) -> Result<PathBuf, String> {
-    let url = icon_url.trim();
+    let bytes = download_image(agent, icon_url, MAX_ICON_DOWNLOAD_BYTES)?;
+    save_image(dest_png, &decode_and_resize_icon(&bytes)?)?;
+    Ok(dest_png.to_path_buf())
+}
+
+fn download_image(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let url = url.trim();
     validate_https_url(url)?;
     let mut resp = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|e| format!("Icon fetch failed: {e}"))?;
-
+        .map_err(|e| format!("Image fetch failed: {e}"))?;
     if resp.status().as_u16() != 200 {
-        return Err(format!("Icon download HTTP {}", resp.status().as_u16()));
+        return Err(format!("Image download HTTP {}", resp.status().as_u16()));
     }
-
-    let bytes = resp
-        .body_mut()
+    resp.body_mut()
         .with_config()
-        .limit(MAX_ICON_DOWNLOAD_BYTES)
+        .limit(max_bytes)
         .read_to_vec()
-        .map_err(|e| format!("Failed reading icon bytes: {e}"))?;
-
-    let out_bytes = decode_and_resize_icon(&bytes)?;
-
-    if let Some(parent) = dest_png.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed creating icon cache dir: {e}"))?;
-    }
-
-    super::storage::write_bytes_atomic(dest_png, &out_bytes)?;
-    Ok(dest_png.to_path_buf())
+        .map_err(|e| format!("Failed reading image bytes: {e}"))
 }
 
-/// Converts raw GitHub README or Release Notes Markdown into clean readable blocks,
-/// stripping raw HTML tags, shield/badge image rows, and cluttered inline syntax.
-pub fn parse_markdown_blocks(raw: &str) -> Vec<MdBlock> {
-    const MAX_BLOCKS: usize = 120;
-    let mut blocks = Vec::new();
-    let mut para_buf: Vec<String> = Vec::new();
-    let mut in_code = false;
-    let mut in_comment = false;
-    let mut code_buf: Vec<String> = Vec::new();
-
-    let flush_para = |buf: &mut Vec<String>, out: &mut Vec<MdBlock>| {
-        if buf.is_empty() {
-            return;
-        }
-        let joined = buf.join(" ");
-        let cleaned = strip_inline_markdown(&joined);
-        if !cleaned.is_empty() {
-            out.push(MdBlock::Paragraph(cleaned));
-        }
-        buf.clear();
-    };
-
-    for raw_line in raw.lines() {
-        if blocks.len() >= MAX_BLOCKS {
-            break;
-        }
-        let trimmed = raw_line.trim();
-
-        if !in_comment && trimmed.starts_with("```") {
-            flush_para(&mut para_buf, &mut blocks);
-            if in_code {
-                let code = code_buf.join("\n").trim().to_string();
-                if !code.is_empty() {
-                    blocks.push(MdBlock::CodeBlock(code));
-                }
-                code_buf.clear();
-                in_code = false;
-            } else {
-                in_code = true;
-            }
-            continue;
-        }
-
-        if in_code {
-            code_buf.push(raw_line.to_string());
-            continue;
-        }
-
-        let uncommented = strip_html_comments_line(raw_line, &mut in_comment);
-        let trimmed = uncommented.trim();
-
-        if trimmed.is_empty() {
-            flush_para(&mut para_buf, &mut blocks);
-            continue;
-        }
-
-        // Skip horizontal rules and pure badge/image rows.
-        if trimmed == "---"
-            || trimmed == "***"
-            || trimmed == "___"
-            || is_image_or_badge_line(trimmed)
-        {
-            flush_para(&mut para_buf, &mut blocks);
-            continue;
-        }
-
-        if let Some((level, rest)) = parse_heading(trimmed) {
-            flush_para(&mut para_buf, &mut blocks);
-            let title = strip_inline_markdown(rest);
-            if !title.is_empty() {
-                blocks.push(MdBlock::Heading { level, text: title });
-            }
-            continue;
-        }
-
-        if let Some(quote_body) = trimmed.strip_prefix("> ") {
-            flush_para(&mut para_buf, &mut blocks);
-            let text = strip_inline_markdown(quote_body.trim());
-            if !text.is_empty() {
-                blocks.push(MdBlock::Blockquote(text));
-            }
-            continue;
-        }
-
-        if let Some(bullet_body) = parse_bullet(trimmed) {
-            flush_para(&mut para_buf, &mut blocks);
-            let text = strip_inline_markdown(bullet_body);
-            if !text.is_empty() {
-                blocks.push(MdBlock::Bullet(text));
-            }
-            continue;
-        }
-
-        let line_no_html = strip_html_tags(trimmed);
-        if !line_no_html.trim().is_empty() {
-            para_buf.push(line_no_html);
-        }
+fn save_image(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed creating image cache dir: {e}"))?;
     }
-
-    if in_code && !code_buf.is_empty() && blocks.len() < MAX_BLOCKS {
-        let code = code_buf.join("\n").trim().to_string();
-        if !code.is_empty() {
-            blocks.push(MdBlock::CodeBlock(code));
-        }
-    }
-    flush_para(&mut para_buf, &mut blocks);
-    blocks
+    super::storage::write_bytes_atomic(dest, bytes)
 }
 
-fn parse_heading(line: &str) -> Option<(u8, &str)> {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    let rest = line[hashes..].trim_start();
-    if rest.is_empty() {
-        return None;
-    }
-    Some((hashes as u8, rest.trim_end_matches('#').trim()))
+const MAX_SHOT_DOWNLOAD_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_SHOT_DIMENSION: u32 = 8192;
+const MAX_SHOT_DECODE_BYTES: u64 = 256 * 1024 * 1024;
+const SHOT_FIT: u32 = 1920;
+/// Anything smaller is an icon or a divider, not a screenshot.
+const MIN_SHOT_WIDTH: u32 = 280;
+const MIN_SHOT_HEIGHT: u32 = 140;
+
+/// A screenshot saved in the cache, ready to draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screenshot {
+    pub path: PathBuf,
+    pub caption: String,
+    pub width: u32,
+    pub height: u32,
 }
 
-fn parse_bullet(line: &str) -> Option<&str> {
-    if let Some(rest) = line
-        .strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))
-        .or_else(|| line.strip_prefix("+ "))
-    {
-        return Some(rest.trim());
+/// Returns the cached copy of a README picture, downloading it first when needed.
+pub fn fetch_screenshot(
+    agent: &ureq::Agent,
+    image: &super::markdown::MdImage,
+    cache_dir: &Path,
+) -> Result<Screenshot, String> {
+    let path = cache_dir.join(screenshot_file_name(&image.url));
+    if image::image_dimensions(&path).is_err() {
+        let bytes = download_image(agent, &image.url, MAX_SHOT_DOWNLOAD_BYTES)?;
+        save_image(&path, &decode_screenshot(&bytes)?)?;
     }
-    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0
-        && let Some(rest) = line[digits..].strip_prefix(". ")
-    {
-        return Some(rest.trim());
-    }
-    None
+    let (width, height) =
+        image::image_dimensions(&path).map_err(|e| format!("Failed reading screenshot: {e}"))?;
+    Ok(Screenshot {
+        path,
+        caption: image.caption.clone(),
+        width,
+        height,
+    })
 }
 
-fn is_image_or_badge_line(line: &str) -> bool {
-    let t = line.trim();
-    t.starts_with("![") || t.starts_with("[![")
+fn decode_screenshot(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let img = decode_within(bytes, MAX_SHOT_DIMENSION, MAX_SHOT_DECODE_BYTES, SHOT_FIT)?;
+    if img.width() < MIN_SHOT_WIDTH || img.height() < MIN_SHOT_HEIGHT {
+        return Err("Too small to be a screenshot".into());
+    }
+    encode_png(&img)
 }
 
-fn strip_html_comments_line(line: &str, in_comment: &mut bool) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while !rest.is_empty() {
-        if *in_comment {
-            if let Some(end) = rest.find("-->") {
-                *in_comment = false;
-                rest = &rest[end + 3..];
-            } else {
-                return out;
-            }
-        } else if let Some(start) = rest.find("<!--") {
-            out.push_str(&rest[..start]);
-            *in_comment = true;
-            rest = &rest[start + 4..];
-        } else {
-            out.push_str(rest);
-            break;
-        }
-    }
-    out
-}
-
-fn is_known_html_tag(interior: &str) -> bool {
-    const TAGS: &[&str] = &[
-        "a",
-        "abbr",
-        "b",
-        "blockquote",
-        "br",
-        "caption",
-        "center",
-        "code",
-        "col",
-        "colgroup",
-        "dd",
-        "del",
-        "details",
-        "div",
-        "dl",
-        "dt",
-        "em",
-        "figcaption",
-        "figure",
-        "font",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "head",
-        "hr",
-        "html",
-        "i",
-        "img",
-        "ins",
-        "kbd",
-        "li",
-        "main",
-        "mark",
-        "nav",
-        "ol",
-        "p",
-        "picture",
-        "pre",
-        "q",
-        "s",
-        "samp",
-        "section",
-        "small",
-        "source",
-        "span",
-        "strike",
-        "strong",
-        "sub",
-        "summary",
-        "sup",
-        "table",
-        "tbody",
-        "td",
-        "tfoot",
-        "th",
-        "thead",
-        "tr",
-        "tt",
-        "u",
-        "ul",
-        "video",
-        "wbr",
-        "style",
-        "script",
-        "svg",
-    ];
-    // HTML tag names must appear immediately after `<` or `</` (rejecting `< b` comparisons).
-    let (is_closing, after_slash) = match interior.strip_prefix('/') {
-        Some(rest) => (true, rest),
-        None => (false, interior),
-    };
-    if after_slash.contains('<') {
-        return false;
-    }
-    let after_slash = after_slash.strip_suffix('/').unwrap_or(after_slash);
-    let name_len = after_slash
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric())
-        .count();
-    if name_len == 0 {
-        return false;
-    }
-    let name = &after_slash[..name_len];
-    if !name.as_bytes()[0].is_ascii_alphabetic() {
-        return false;
-    }
-    let remainder = &after_slash[name_len..];
-    if !remainder.is_empty() && !remainder.starts_with(char::is_whitespace) {
-        return false;
-    }
-    // Preserve single uppercase generic type placeholders such as `<A>`, `<B>`, `<P>`, `<S>`.
-    if !is_closing
-        && name_len == 1
-        && remainder.trim().is_empty()
-        && name.as_bytes()[0].is_ascii_uppercase()
-        && !interior.trim_end().ends_with('/')
-    {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    TAGS.contains(&lower.as_str())
-}
-
-fn strip_html_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-    while let Some(rel_lt) = input[pos..].find('<') {
-        let lt = pos + rel_lt;
-        out.push_str(&input[pos..lt]);
-        if let Some(rel_gt) = input[lt + 1..].find('>') {
-            let gt = lt + 1 + rel_gt;
-            let interior = &input[lt + 1..gt];
-            if is_known_html_tag(interior) {
-                pos = gt + 1;
-                continue;
-            }
-        }
-        out.push('<');
-        pos = lt + 1;
-    }
-    out.push_str(&input[pos..]);
-    out
-}
-
-fn strip_inline_markdown(input: &str) -> String {
-    let without_html = strip_html_tags(input);
-    // Strip markdown images `![alt](url)` and simplify `[label](url)` -> `label`.
-    let mut res = String::with_capacity(without_html.len());
-    let chars: Vec<char> = without_html.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        if chars[i] == '!'
-            && i + 1 < chars.len()
-            && chars[i + 1] == '['
-            && let Some((_, end_link)) = parse_markdown_link(&chars, i + 1)
-        {
-            i = end_link + 1;
-            continue;
-        }
-        if chars[i] == '['
-            && let Some((label, end_link)) = parse_markdown_link(&chars, i)
-        {
-            res.push_str(&label);
-            i = end_link + 1;
-            continue;
-        }
-        if !matches!(chars[i], '*' | '`') {
-            res.push(chars[i]);
-        }
-        i += 1;
-    }
-
-    res.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn parse_markdown_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
-    let mut j = open_bracket + 1;
-    while j < chars.len() && chars[j] != ']' {
-        j += 1;
-    }
-    if j + 1 < chars.len() && chars[j] == ']' && chars[j + 1] == '(' {
-        let label: String = chars[open_bracket + 1..j].iter().collect();
-        let mut k = j + 2;
-        while k < chars.len() && chars[k] != ')' {
-            k += 1;
-        }
-        if k < chars.len() {
-            return Some((label, k));
-        }
-    }
-    None
+fn screenshot_file_name(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(url.as_bytes());
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{name}.png")
 }
 
 #[cfg(test)]
@@ -1744,6 +1797,7 @@ mod tests {
             executable: Some("RENotepad.exe".into()),
             install_kind: InstallKind::Auto,
             silent_args: None,
+            platforms: BTreeMap::new(),
         };
 
         let (picked, kind) = select_best_windows_asset(&assets, &src, "x86_64");
@@ -1765,6 +1819,7 @@ mod tests {
             executable: Some("localsend_app.exe".into()),
             install_kind: InstallKind::Auto,
             silent_args: None,
+            platforms: BTreeMap::new(),
         };
         let (picked, kind) = select_best_windows_asset(&assets, &src, "x86_64");
         assert_eq!(picked.unwrap().name, "LocalSend-1.19.1-windows-x86-64.zip");
@@ -1786,6 +1841,7 @@ mod tests {
             executable: Some("forma.exe".into()),
             install_kind: InstallKind::NsisInstaller,
             silent_args: None,
+            platforms: BTreeMap::new(),
         };
 
         let (picked, kind) = select_best_windows_asset(&assets, &src, "x86_64");
@@ -1798,7 +1854,9 @@ mod tests {
         let h1 = "a".repeat(64);
         let h2 = "b".repeat(64);
 
-        let manifest = format!("{h1}  rustcalc-v0.10.0-linux.tar.gz\n{h2} *rustcalc-v0.10.0-windows-x86_64.zip\n");
+        let manifest = format!(
+            "{h1}  rustcalc-v0.10.0-linux.tar.gz\n{h2} *rustcalc-v0.10.0-windows-x86_64.zip\n"
+        );
         assert_eq!(
             parse_expected_sha256(&manifest, "rustcalc-v0.10.0-windows-x86_64.zip"),
             Some(h2.clone())
@@ -1815,51 +1873,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_markdown_blocks_and_strips_badges() {
-        let md = r#"
-# Shelf
-
-[![Build](https://img.shields.io/badge/build-passing-green)](https://example.com)
-
-Fast **native** [launcher](https://example.com) for Windows.
-
-> Important callout note.
-
-## Features
-- Portable `zip` extraction
-- Clean layout
-
-```powershell
-cargo test
-```
-"#;
-        let blocks = parse_markdown_blocks(md);
-        assert!(matches!(
-            &blocks[0],
-            MdBlock::Heading { level: 1, text } if text == "Shelf"
-        ));
-        assert!(matches!(
-            &blocks[1],
-            MdBlock::Paragraph(p) if p == "Fast native launcher for Windows."
-        ));
-        assert!(matches!(
-            &blocks[2],
-            MdBlock::Blockquote(q) if q == "Important callout note."
-        ));
-        assert!(matches!(
-            &blocks[3],
-            MdBlock::Heading { level: 2, text } if text == "Features"
-        ));
-        assert!(matches!(&blocks[4], MdBlock::Bullet(b) if b == "Portable zip extraction"));
-        assert!(matches!(&blocks[6], MdBlock::CodeBlock(c) if c == "cargo test"));
-    }
-
-    #[test]
     fn generates_deduplicated_repo_icon_candidates() {
         let urls = candidate_repo_icon_urls("devDocs404/Bench");
         assert_eq!(
             urls.first().map(String::as_str),
-            Some("https://raw.githubusercontent.com/devDocs404/Bench/HEAD/src-tauri/icons/128x128.png")
+            Some(
+                "https://raw.githubusercontent.com/devDocs404/Bench/HEAD/src-tauri/icons/128x128.png"
+            )
         );
         assert!(urls.iter().any(|u| u.ends_with("/app-icon.png")));
         assert!(urls.iter().any(|u| u.ends_with("/assets/bench.png")));
@@ -1929,6 +1949,7 @@ cargo test
             executable: None,
             install_kind: InstallKind::Auto,
             silent_args: None,
+            platforms: BTreeMap::new(),
         };
 
         let picked = select_checksum_asset(
@@ -2010,58 +2031,30 @@ cargo test
         .unwrap();
         assert_eq!(legacy.api_url, None);
 
-        assert!(matches_architecture("app-win32-x64.zip", "x86_64"));
-        assert!(matches_architecture("app-win32-arm64.zip", "aarch64"));
-        assert!(!matches_architecture("app-win32-ia32.zip", "x86_64"));
-        assert!(!matches_architecture("app-win32.zip", "x86_64"));
-        assert!(!matches_architecture("app-x86.zip", "x86_64"));
-    }
-
-    #[test]
-    fn markdown_parser_preserves_bare_lt_placeholders_generics_and_strips_html_comments() {
-        let md = r#"
-Hello <!-- inline hidden --> world <!-- second --> ok
-
-<!--
-multi-line comment
-still hidden
--->
-
-if a < b then keep going
-Check if a < b && c > d works.
-Usage: shelf.exe --data-dir <path> --wait-pid <pid>
-Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
-
-<p align="center">Centered intro with <a href="https://example.com">link</a><br/>done</p>
-<div align="center">
-  <img src="https://example.com/banner.png"/>
-</div>
-
-```html
-<!-- keep comment inside code fence -->
-```
-"#;
-        let blocks = parse_markdown_blocks(md);
-        let texts: Vec<&str> = blocks
-            .iter()
-            .filter_map(|b| match b {
-                MdBlock::Paragraph(p) => Some(p.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(texts[0], "Hello world ok");
-        assert!(texts[1].contains("if a < b then keep going"));
-        assert!(texts[1].contains("if a < b && c > d works."));
-        assert!(texts[1].contains("shelf.exe --data-dir <path> --wait-pid <pid>"));
-        assert!(texts[1].contains("Vec<String>, Result<T, E>, Option<S>, Pair<A, B>"));
-        assert_eq!(texts[2], "Centered intro with linkdone");
-        assert!(
-            blocks
-                .iter()
-                .all(|b| !matches!(b, MdBlock::Paragraph(p) if p.contains("hidden") || p.contains("multi-line")))
-        );
-        assert!(blocks.iter().any(
-            |b| matches!(b, MdBlock::CodeBlock(c) if c == "<!-- keep comment inside code fence -->")
+        assert!(matches_architecture(
+            "app-win32-x64.zip",
+            "x86_64",
+            TargetOs::Windows
+        ));
+        assert!(matches_architecture(
+            "app-win32-arm64.zip",
+            "aarch64",
+            TargetOs::Windows
+        ));
+        assert!(!matches_architecture(
+            "app-win32-ia32.zip",
+            "x86_64",
+            TargetOs::Windows
+        ));
+        assert!(!matches_architecture(
+            "app-win32.zip",
+            "x86_64",
+            TargetOs::Windows
+        ));
+        assert!(!matches_architecture(
+            "app-x86.zip",
+            "x86_64",
+            TargetOs::Windows
         ));
     }
 
@@ -2080,6 +2073,25 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
     }
 
     #[test]
+    fn screenshots_are_shrunk_and_tiny_or_broken_pictures_refused() {
+        let png =
+            |w, h| encode_png(&image::DynamicImage::ImageRgb8(image::RgbImage::new(w, h))).unwrap();
+        let shrunk =
+            image::load_from_memory(&decode_screenshot(&png(3840, 2160)).unwrap()).unwrap();
+        assert_eq!((shrunk.width(), shrunk.height()), (1920, 1080));
+        assert!(decode_screenshot(&png(64, 64)).is_err());
+        assert!(decode_screenshot(b"<html>not found</html>").is_err());
+
+        let name = screenshot_file_name("https://github.com/a/b/../x.png");
+        assert_eq!(name.len(), 36);
+        assert!(
+            name.trim_end_matches(".png")
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        );
+    }
+
+    #[test]
     fn infer_kind_enforces_configured_installer_family() {
         let assets = vec![
             asset("MyApp-1.0-windows-x86_64.zip"),
@@ -2095,6 +2107,7 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
             executable: Some("myapp.exe".into()),
             install_kind: InstallKind::NsisInstaller,
             silent_args: None,
+            platforms: BTreeMap::new(),
         };
         let (picked, kind) = select_best_windows_asset(&assets, &nsis_src, "x86_64");
         assert_eq!(picked.unwrap().name, "MyApp-1.0-windows-x86_64-setup.exe");
@@ -2108,6 +2121,7 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
             executable: Some("myapp.exe".into()),
             install_kind: InstallKind::MsiInstaller,
             silent_args: None,
+            platforms: BTreeMap::new(),
         };
         let (picked_msi, kind_msi) = select_best_windows_asset(&assets, &msi_src, "x86_64");
         assert_eq!(picked_msi.unwrap().name, "MyApp-1.0-x64.msi");
@@ -2121,11 +2135,11 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
         assert!(msi_rejects_exe.0.is_none());
 
         assert_eq!(
-            infer_kind("app-x64.zip", InstallKind::NsisInstaller),
+            infer_kind("app-x64.zip", InstallKind::NsisInstaller, TargetOs::Windows),
             None
         );
         assert_eq!(
-            infer_kind("app-x64.zip", InstallKind::Auto),
+            infer_kind("app-x64.zip", InstallKind::Auto, TargetOs::Windows),
             Some(InstallKind::PortableZip)
         );
     }
@@ -2152,7 +2166,10 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
         let manifest: ShelfManifest = serde_json::from_str(raw).unwrap();
         let app = manifest.into_catalog_app("acme/demo-app", "acme").unwrap();
         assert_eq!(app.id, "demo-app");
-        assert_eq!(app.homepage.as_deref(), Some("https://github.com/acme/demo-app"));
+        assert_eq!(
+            app.homepage.as_deref(),
+            Some("https://github.com/acme/demo-app")
+        );
         assert_eq!(
             app.icon_url.as_deref(),
             Some("https://raw.githubusercontent.com/acme/demo-app/HEAD/assets/icon.png")
@@ -2165,6 +2182,8 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
             "LocalSend",
             "https://github.com/localsend/localsend.git",
             "Great cross-device sharing app",
+            &[TargetOs::Windows, TargetOs::Macos, TargetOs::Linux],
+            None,
         )
         .unwrap();
         assert_eq!(payload["title"], "[Request]: LocalSend");
@@ -2175,10 +2194,69 @@ Types: Vec<String>, Result<T, E>, Option<S>, Pair<A, B>
         let body = payload["body"].as_str().unwrap();
         assert!(body.contains("LocalSend"));
         assert!(body.contains("https://github.com/localsend/localsend"));
+        assert!(body.contains("Windows, macOS, Linux"));
         assert!(body.contains("Great cross-device sharing app"));
 
-        assert!(super::build_community_request_payload("   ", "a/b", "").is_err());
-        assert!(super::build_community_request_payload("App", "not-a-repo", "").is_err());
+        assert!(
+            super::build_community_request_payload("   ", "a/b", "", &[TargetOs::Windows], None)
+                .is_err()
+        );
+        assert!(
+            super::build_community_request_payload(
+                "App",
+                "not-a-repo",
+                "",
+                &[TargetOs::Windows],
+                None
+            )
+            .is_err()
+        );
+        assert!(super::build_community_request_payload("App", "a/b", "", &[], None).is_err());
+    }
+
+    #[test]
+    fn selects_macos_and_linux_assets_including_universal_and_appimage() {
+        let assets = vec![
+            asset("Shelf-v0.3.0-windows-x86_64-setup.exe"),
+            asset("Shelf-v0.3.0-macos-universal.dmg"),
+            asset("Shelf-macos-universal.tar.gz"),
+            asset("Shelf-v0.3.0-linux-x86_64.AppImage"),
+            asset("Shelf-v0.3.0-linux-x86_64.deb"),
+            asset("Shelf-v0.3.0-linux-x86_64.rpm"),
+            asset("Shelf-linux-x86_64.tar.gz"),
+            asset("Shelf-v0.3.0-linux-aarch64.AppImage"),
+            asset("SHA256SUMS.txt"),
+        ];
+        let auto = AppSource::GithubRelease {
+            repo: "devDocs404/Shelf".into(),
+            asset_patterns: vec![],
+            exclude_patterns: vec![],
+            checksum_patterns: vec![],
+            executable: None,
+            install_kind: InstallKind::Auto,
+            silent_args: None,
+            platforms: BTreeMap::new(),
+        };
+
+        let detected = detect_available_oses(&assets);
+        assert_eq!(
+            detected,
+            vec![TargetOs::Windows, TargetOs::Macos, TargetOs::Linux]
+        );
+
+        let (mac_arm, mac_arm_kind) = select_best_asset(&assets, &auto, TargetOs::Macos, "aarch64");
+        assert_eq!(mac_arm.unwrap().name, "Shelf-v0.3.0-macos-universal.dmg");
+        assert_eq!(mac_arm_kind, InstallKind::MacosDmg);
+
+        let (mac_x64, _) = select_best_asset(&assets, &auto, TargetOs::Macos, "x86_64");
+        assert_eq!(mac_x64.unwrap().name, "Shelf-v0.3.0-macos-universal.dmg");
+
+        let (lin_x64, lin_x64_kind) = select_best_asset(&assets, &auto, TargetOs::Linux, "x86_64");
+        assert_eq!(lin_x64.unwrap().name, "Shelf-v0.3.0-linux-x86_64.AppImage");
+        assert_eq!(lin_x64_kind, InstallKind::LinuxAppImage);
+
+        let (lin_arm, _) = select_best_asset(&assets, &auto, TargetOs::Linux, "aarch64");
+        assert_eq!(lin_arm.unwrap().name, "Shelf-v0.3.0-linux-aarch64.AppImage");
     }
 
     #[test]

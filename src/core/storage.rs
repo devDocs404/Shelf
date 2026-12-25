@@ -27,11 +27,14 @@ pub struct StoragePaths {
     pub cache_dir: PathBuf,
     pub icons_dir: PathBuf,
     pub readme_cache_dir: PathBuf,
+    pub screenshots_dir: PathBuf,
     pub staging_dir: PathBuf,
     pub config_file: PathBuf,
     pub secrets_file: PathBuf,
     pub state_file: PathBuf,
     pub cached_catalog_file: PathBuf,
+    pub cached_personal_shelf_file: PathBuf,
+    pub cached_personal_shelf_meta_file: PathBuf,
     pub cached_releases_file: PathBuf,
     pub cached_repos_file: PathBuf,
 }
@@ -50,6 +53,7 @@ impl StoragePaths {
         let cache_dir = root.join("cache");
         let icons_dir = cache_dir.join("icons");
         let readme_cache_dir = cache_dir.join("readme");
+        let screenshots_dir = cache_dir.join("screenshots");
         let staging_dir = apps_dir.join(".staging");
 
         Self {
@@ -57,6 +61,8 @@ impl StoragePaths {
             secrets_file: root.join("secrets.dpapi"),
             state_file: root.join("state.json"),
             cached_catalog_file: cache_dir.join("catalog.json"),
+            cached_personal_shelf_file: cache_dir.join("personal-shelf.json"),
+            cached_personal_shelf_meta_file: cache_dir.join("personal-shelf-meta.json"),
             cached_releases_file: cache_dir.join("releases.json"),
             cached_repos_file: cache_dir.join("repos.json"),
             root,
@@ -64,6 +70,7 @@ impl StoragePaths {
             cache_dir,
             icons_dir,
             readme_cache_dir,
+            screenshots_dir,
             staging_dir,
         }
     }
@@ -75,6 +82,7 @@ impl StoragePaths {
             &self.cache_dir,
             &self.icons_dir,
             &self.readme_cache_dir,
+            &self.screenshots_dir,
             &self.staging_dir,
         ] {
             fs::create_dir_all(dir)
@@ -293,10 +301,24 @@ pub fn save_config(paths: &StoragePaths, config: &ShelfConfig) -> Result<(), Str
     write_json_atomic(&paths.config_file, config)
 }
 
-/// Loads the GitHub token encrypted via Windows DPAPI from `secrets.dpapi`.
+fn secret_account_key(paths: &StoragePaths) -> String {
+    if paths.root == default_data_root() {
+        return "github-token".to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(paths.root.to_string_lossy().as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &hash[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("github-token-{hex}")
+}
+
+/// Loads the GitHub token from OS-native secure storage (DPAPI / macOS Keychain / Secret Service).
 pub fn load_github_token(paths: &StoragePaths) -> Option<String> {
-    let bytes = fs::read(&paths.secrets_file).ok()?;
-    let decrypted = platform::unprotect_secret(&bytes).ok()?;
+    let key = secret_account_key(paths);
+    let decrypted = platform::load_secret(&key, &paths.secrets_file)?;
     let trimmed = decrypted.trim().to_string();
     if trimmed.is_empty() {
         None
@@ -305,20 +327,12 @@ pub fn load_github_token(paths: &StoragePaths) -> Option<String> {
     }
 }
 
-/// Encrypts and persists an optional GitHub token to `secrets.dpapi` (or deletes it if empty).
+/// Persists an optional GitHub token in OS-native secure storage (or deletes it if empty).
 pub fn save_github_token(paths: &StoragePaths, token: Option<&str>) -> Result<(), String> {
+    let key = secret_account_key(paths);
     match token.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tok) => {
-            let encrypted = platform::protect_secret(tok)?;
-            write_bytes_atomic(&paths.secrets_file, &encrypted)
-        }
-        None => {
-            if paths.secrets_file.exists() {
-                fs::remove_file(&paths.secrets_file)
-                    .map_err(|e| format!("Failed removing {}: {e}", paths.secrets_file.display()))?;
-            }
-            Ok(())
-        }
+        Some(tok) => platform::store_secret(&key, &paths.secrets_file, tok),
+        None => platform::delete_secret(&key, &paths.secrets_file),
     }
 }
 
@@ -367,7 +381,13 @@ pub fn save_repo_cache(paths: &StoragePaths, cache: &RepoCache) -> Result<(), St
 fn readme_cache_path(paths: &StoragePaths, app_id: &str) -> PathBuf {
     let safe_id: String = app_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     paths.readme_cache_dir.join(format!("{safe_id}.json"))
 }
@@ -406,6 +426,7 @@ pub fn export_my_apps(path: &Path, apps: &[CatalogApp]) -> Result<(), String> {
         })
         .collect();
     let bundle = ShelfExportBundle {
+        schema_version: 1,
         version: 1,
         exported_at_unix: unix_now(),
         apps: sanitized,
@@ -439,6 +460,49 @@ pub fn load_cached_remote_catalog(paths: &StoragePaths) -> Option<Catalog> {
 
 pub fn save_cached_remote_catalog(paths: &StoragePaths, catalog: &Catalog) -> Result<(), String> {
     write_json_atomic(&paths.cached_catalog_file, catalog)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PersonalShelfCacheMeta {
+    pub url: String,
+    pub etag: Option<String>,
+    pub checked_at_unix: u64,
+}
+
+pub fn load_cached_personal_shelf(
+    paths: &StoragePaths,
+) -> (Vec<CatalogApp>, Option<PersonalShelfCacheMeta>) {
+    let meta = read_json_optional::<PersonalShelfCacheMeta>(&paths.cached_personal_shelf_meta_file)
+        .ok()
+        .flatten();
+    let apps = read_json_optional::<Vec<CatalogApp>>(&paths.cached_personal_shelf_file)
+        .ok()
+        .flatten()
+        .map(|mut list| {
+            list.retain(|a| super::model::validate_catalog_app(a).is_ok());
+            for a in &mut list {
+                a.user_added = true;
+                a.from_personal_sync = true;
+            }
+            list
+        })
+        .unwrap_or_default();
+    (apps, meta)
+}
+
+pub fn save_cached_personal_shelf(
+    paths: &StoragePaths,
+    apps: &[CatalogApp],
+    meta: &PersonalShelfCacheMeta,
+) -> Result<(), String> {
+    write_json_atomic(&paths.cached_personal_shelf_file, &apps)?;
+    write_json_atomic(&paths.cached_personal_shelf_meta_file, meta)
+}
+
+pub fn clear_cached_personal_shelf(paths: &StoragePaths) {
+    let _ = fs::remove_file(&paths.cached_personal_shelf_file);
+    let _ = fs::remove_file(&paths.cached_personal_shelf_meta_file);
 }
 
 /// Returns true if `path` is a symlink or (on Windows) a reparse point such as a junction.
@@ -615,7 +679,10 @@ mod tests {
 
         // Reloading reads token cleanly from secrets.dpapi.
         let reloaded = load_config_and_token(&paths).unwrap();
-        assert_eq!(reloaded.github_token.as_deref(), Some("ghp_test_secret_12345"));
+        assert_eq!(
+            reloaded.github_token.as_deref(),
+            Some("ghp_test_secret_12345")
+        );
 
         // Removing token deletes secrets.dpapi.
         save_github_token(&paths, None).unwrap();
@@ -646,8 +713,10 @@ mod tests {
                 executable: None,
                 install_kind: InstallKind::Auto,
                 silent_args: None,
+                platforms: std::collections::BTreeMap::new(),
             },
             user_added: true,
+            from_personal_sync: false,
         }];
 
         export_my_apps(&bundle_path, &apps).unwrap();
@@ -686,8 +755,10 @@ mod tests {
                 executable: exe.map(str::to_string),
                 install_kind: InstallKind::Auto,
                 silent_args: None,
+                platforms: std::collections::BTreeMap::new(),
             },
             user_added: true,
+            from_personal_sync: false,
         };
 
         for bad in [
@@ -702,6 +773,7 @@ mod tests {
 
         let bundle_path = tmp.path().join("bad-bundle.json");
         let bundle = ShelfExportBundle {
+            schema_version: 1,
             version: 1,
             exported_at_unix: 0,
             apps: vec![make_app("../escape", None)],

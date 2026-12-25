@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.devdocs404.shelf</id>
+  <name>Shelf</name>
+  <summary>Ultra-light native Rust app catalog and launcher</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Discover open-source desktop apps from GitHub Releases, track your own repositories locally or via personal shelf.json sync, and install, update, or uninstall them cleanly.</p>
+  </description>
+  <url type="homepage">https://github.com/devDocs404/Shelf</url>
+  <url type="bugtracker">https://github.com/devDocs404/Shelf/issues</url>
+  <launchable type="desktop-id">shelf.desktop</launchable>
+  <developer id="io.github.devdocs404">
+    <name>devDocs404</name>
+  </developer>
+</component>

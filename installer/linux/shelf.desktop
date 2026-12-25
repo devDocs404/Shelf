@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Shelf
+GenericName=App Launcher
+Comment=Ultra-light native Rust app catalog and launcher
+Exec=shelf
+Icon=shelf
+Terminal=false
+Categories=Utility;
+Keywords=apps;launcher;github;releases;installer;
+StartupWMClass=shelf

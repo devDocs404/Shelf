@@ -4,56 +4,65 @@
 
 # Shelf
 
-Ultra-light, native Rust Windows app catalog and launcher built with [GPUI](https://www.gpui.rs/). Discover open-source Windows apps from GitHub Releases, track your own personal repositories locally, and install, update, or uninstall them cleanly from a single standalone executable.
+Ultra-light, native Rust cross-platform app catalog and launcher built with [GPUI](https://www.gpui.rs/). Discover open-source apps from GitHub Releases on **Windows, macOS, and Linux**, track personal repositories locally or sync your own cross-platform `shelf.json` from GitHub, and install, update, or uninstall cleanly.
 
 </div>
 
 ## Features
 
-- **Pure native performance**: Single ~13 MB static executable with hardware-accelerated GPUI rendering and zero WebView overhead.
-- **Community Catalog + Local My Apps**: Ships with a PR-curated open-source Windows app catalog ([`catalog/community.json`](catalog/community.json)), while personal or custom `owner/repo` entries added through the UI stay strictly local in **My Apps**.
-- **Rich GitHub details**: Fetches stars, forks, license, primary language, topics, release download counts, all detected Windows packages (`.zip`, portable `.exe`, setup `.exe`, `.msi`), release notes, and on-demand README overviews — all cached with GitHub `ETag` (`304 Not Modified`) headers.
-- **Safe portable + installer management**: Extracts portable archives safely (Zip-Slip checked), verifies SHA-256 checksums when published, creates optional Start Menu shortcuts, and falls back to silent native installers when needed.
-- **Privacy by design**: Zero telemetry. Any optional GitHub personal access token is encrypted at rest using **Windows DPAPI** (`secrets.dpapi`) and is never written to `config.json` or exported bundles.
+- **Pure native performance**: Hardware-accelerated GPUI rendering with zero WebView overhead on Windows, macOS (Universal), and Linux.
+- **Community Catalog + Personal My Apps**: Ships with a PR-curated open-source catalog ([`catalog/community.json`](catalog/community.json)) filtered automatically to your OS, while personal `owner/repo` entries stay private in **My Apps**.
+- **Personal GitHub `shelf.json` Sync**: Attach a GitHub repo, blob URL, raw URL, or Gist containing your own `shelf.json` in **Settings → Catalog** to keep your My Apps synced across Windows, macOS, and Linux (supports private repos with your token).
+- **Rich GitHub details & safe installs**: Stars, forks, license, topics, release notes, formatted README with screenshots, ETag (`304`) caching, Zip/Tar-Slip checks, SHA-256 checksum verification, and native installers (`.exe`/`.msi`, `.dmg`/`.app`/`.pkg`, `.AppImage`/`.tar.*`/`.deb`/`.rpm`).
+- **Privacy by design**: Zero telemetry. Optional GitHub tokens are stored via **Windows DPAPI** (`secrets.dpapi`), **macOS Keychain**, or **Linux Secret Service** (with `0600` local fallback when no keyring daemon is available).
 
-## Installation (Windows)
+## Installation
 
-- **Setup Installer (recommended)**: Download `Shelf-v<version>-windows-x86_64-setup.exe` from [GitHub Releases](https://github.com/devDocs404/Shelf/releases). It installs Shelf per-user into `%LOCALAPPDATA%\Programs\Shelf` (no admin required) and registers a Start Menu shortcut and `App Paths` entry so Shelf appears in Windows Search and Apps & Features.
-- **Portable**: Download `Shelf-windows-x86_64.exe` to run Shelf directly from any folder without installation.
+Download the latest artifacts from [GitHub Releases](https://github.com/devDocs404/Shelf/releases):
+
+- **Windows**: `Shelf-v<version>-windows-x86_64-setup.exe` (recommended per-user installer) or standalone `Shelf-windows-x86_64.exe`.
+- **macOS (Universal arm64 + x86_64)**: `Shelf-v<version>-macos-universal.dmg` (drag `Shelf.app` to Applications) or `Shelf-macos-universal.tar.gz`.
+- **Linux (`x86_64`)**: `Shelf-v<version>-linux-x86_64.AppImage` (self-updatable), `.deb`, `.rpm`, or `Shelf-linux-x86_64.tar.gz`.
 
 ## Data Storage & Privacy
 
-Everything Shelf stores locally lives under `%LOCALAPPDATA%\Shelf` (or a custom directory passed via `--data-dir <path>` or `SHELF_DATA_DIR`):
+Pass `--data-dir <path>` or set `SHELF_DATA_DIR` to override the default OS data directory:
 
-- `config.json` — Preferences and your local **My Apps** list (never stores tokens).
-- `secrets.dpapi` — Optional GitHub token encrypted for your Windows user account via `CryptProtectData`.
-- `state.json` — Installed app registry and shortcuts.
-- `apps\` — Managed portable applications.
-- `cache\` — ETag-cached releases, repo metadata, READMEs, and icons.
+- **Windows**: `%LOCALAPPDATA%\Shelf`
+- **macOS**: `~/Library/Application Support/Shelf`
+- **Linux**: `$XDG_DATA_HOME/Shelf` (usually `~/.local/share/Shelf`)
 
-## Building from Source (Windows)
+Contents: `config.json` (preferences & local My Apps, never tokens), `state.json` (installed apps & shortcuts), `apps/` (managed portable apps), `cache/` (ETag-cached releases, repos, READMEs, icons, screenshots, and synced personal `shelf.json`).
 
-Requirements:
-- Windows 10/11
-- Rust toolchain (`rustc` + `cargo`, edition 2024) with MSVC build tools
+## Building from Source
 
-```powershell
+Requirements: Rust toolchain (`rustc` + `cargo`, edition 2024).
+
+- **Windows**: MSVC build tools.
+- **macOS**: Xcode Command Line Tools (`xcode-select --install`).
+- **Linux (Ubuntu/Debian)**:
+  ```bash
+  sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+    libvulkan-dev libwayland-dev libfontconfig1-dev libdbus-1-dev pkg-config
+  ```
+
+```bash
 # Run tests and lints
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 
-# Build standalone release binary (statically linked CRT)
-cargo build --release
-
-# Package portable executable + Windows setup installer into dist\
+# Package release artifacts
+# Windows:
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+# macOS (Universal DMG + tar.gz):
+bash scripts/package-macos.sh --universal
+# Linux (AppImage + deb + rpm + tar.gz):
+bash scripts/package-linux.sh
 ```
-
-The standalone executable is output to `target\release\shelf.exe`, and packaged release artifacts (including `Shelf-v<version>-windows-x86_64-setup.exe`) are output to `dist\`.
 
 ## Contributing
 
-Want to add a great open-source Windows app to the Community Catalog or improve Shelf? See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for cross-platform `shelf.json` manifest standards, Community submissions, and Personal Sync formats.
 
 ## License
 

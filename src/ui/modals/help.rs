@@ -4,10 +4,11 @@ use crate::ui::{
         HelpSection, HelpState, HelpWorkflowKind, HelpWorkflowScope, ModalState, SettingsSection,
         ShelfApp,
     },
+    motion,
     theme::{
-        BG_CANVAS, BG_SURFACE_SOFT, FONT_MONO, PRIMARY, RADIUS_FULL, RADIUS_LG, RADIUS_SM,
-        SEMANTIC_POSITIVE, TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow, hairline_default,
-        hairline_soft, svg_icon,
+        BG_CANVAS, BG_SELECTED, BG_SURFACE_SOFT, FONT_MONO, PRIMARY, RADIUS_FULL, RADIUS_LG,
+        RADIUS_SM, SEMANTIC_POSITIVE, TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow,
+        hairline_default, hairline_soft, svg_icon,
     },
 };
 use gpui::{prelude::*, *};
@@ -26,7 +27,7 @@ pub const EXAMPLE_SHELF_MANIFEST_JSON: &str = r##"{
   "name": "MyApp",
   "tagline": "Fast native Windows utility for everyday tasks",
   "category": "Utilities",
-  "accent": "#FF385C",
+  "accent": "#168D53",
   "icon": "assets/icon.png",
   "homepage": "https://github.com/owner/my-app",
   "installer": {
@@ -41,7 +42,7 @@ pub const EXAMPLE_SHELF_MANIFEST_JSON: &str = r##"{
 "##;
 
 pub(super) fn render_help_modal(
-    _app_state: &ShelfApp,
+    app_state: &ShelfApp,
     state: HelpState,
     cx: &mut Context<ShelfApp>,
 ) -> AnyElement {
@@ -60,7 +61,7 @@ pub(super) fn render_help_modal(
         ),
         HelpSection::GitHubAccess => (
             "GitHub Access",
-            "Token scope, capabilities, and local Windows encryption.",
+            "Token scope, capabilities, and OS-native encrypted storage.",
         ),
         HelpSection::PrivacyPolicy => (
             "Privacy & Policy",
@@ -137,41 +138,90 @@ pub(super) fn render_help_modal(
                                         .child("Help & Guide"),
                                 ),
                         )
-                        .child(sidebar_item(
-                            "send",
-                            "Catalog Workflow",
-                            HelpSection::CatalogWorkflow,
-                            state,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "check-circle",
-                            "Catalog Standards",
-                            HelpSection::CatalogStandards,
-                            state,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "globe",
-                            "Catalog Tiers",
-                            HelpSection::CatalogTiers,
-                            state,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "github",
-                            "GitHub Access",
-                            HelpSection::GitHubAccess,
-                            state,
-                            cx,
-                        ))
-                        .child(sidebar_item(
-                            "shield",
-                            "Privacy & Policy",
-                            HelpSection::PrivacyPolicy,
-                            state,
-                            cx,
-                        )),
+                        .child({
+                            let idx = |sec: HelpSection| match sec {
+                                HelpSection::CatalogWorkflow => 0.0f32,
+                                HelpSection::CatalogStandards => 1.0,
+                                HelpSection::CatalogTiers => 2.0,
+                                HelpSection::GitHubAccess => 3.0,
+                                HelpSection::PrivacyPolicy => 4.0,
+                            };
+                            let from_y = idx(app_state.prev_help_section) * 42.0;
+                            let to_y = idx(state.section) * 42.0;
+                            let pill_base = div()
+                                .id("help-sidebar-pill")
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(px(38.))
+                                .rounded(px(RADIUS_SM))
+                                .bg(c(BG_SELECTED))
+                                .border_1()
+                                .border_color(hairline_soft())
+                                .shadow(elevation_shadow());
+                            let pill: AnyElement = if app_state.modal_section_anim_gen > 0
+                                && app_state.prev_help_section != state.section
+                            {
+                                pill_base
+                                    .with_animation(
+                                        ElementId::Name(
+                                            format!(
+                                                "help-pill-{}",
+                                                app_state.modal_section_anim_gen
+                                            )
+                                            .into(),
+                                        ),
+                                        motion::timed(280, motion::apple_ease),
+                                        move |el, t| el.top(px(motion::lerp(from_y, to_y, t))),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                pill_base.top(px(to_y)).into_any_element()
+                            };
+
+                            div().relative().flex().flex_col().child(pill).child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(sidebar_item(
+                                        "send",
+                                        "Catalog Workflow",
+                                        HelpSection::CatalogWorkflow,
+                                        state,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "check-circle",
+                                        "Catalog Standards",
+                                        HelpSection::CatalogStandards,
+                                        state,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "globe",
+                                        "Catalog Tiers",
+                                        HelpSection::CatalogTiers,
+                                        state,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "github",
+                                        "GitHub Access",
+                                        HelpSection::GitHubAccess,
+                                        state,
+                                        cx,
+                                    ))
+                                    .child(sidebar_item(
+                                        "shield",
+                                        "Privacy & Policy",
+                                        HelpSection::PrivacyPolicy,
+                                        state,
+                                        cx,
+                                    )),
+                            )
+                        }),
                 )
                 .child(
                     // Right content pane
@@ -211,7 +261,26 @@ pub(super) fn render_help_modal(
                                 )
                                 .child(close_modal_btn("close-help", cx)),
                         )
-                        .child(
+                        .child({
+                            let animated_body: AnyElement = if app_state.modal_section_anim_gen > 0
+                            {
+                                div()
+                                    .child(body)
+                                    .with_animation(
+                                        ElementId::Name(
+                                            format!(
+                                                "help-body-{}",
+                                                app_state.modal_section_anim_gen
+                                            )
+                                            .into(),
+                                        ),
+                                        motion::timed(240, motion::apple_ease),
+                                        |el, t| el.opacity(t).mt(px((1.0 - t) * 10.0)),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                body
+                            };
                             div()
                                 .id("help-scroll-body")
                                 .flex_1()
@@ -219,8 +288,8 @@ pub(super) fn render_help_modal(
                                 .min_w_0()
                                 .overflow_y_scroll()
                                 .p(px(22.))
-                                .child(body),
-                        ),
+                                .child(animated_body)
+                        }),
                 ),
         )
         .child(
@@ -264,7 +333,7 @@ pub(super) fn render_help_modal(
                 ),
         );
 
-    wrap_centered_modal("help", dialog, cx)
+    wrap_centered_modal("help", app_state.modal_anim_gen, dialog, cx)
 }
 
 fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl IntoElement {
@@ -280,7 +349,7 @@ fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl
                 "2",
                 "search",
                 "Auto-detect release & package",
-                "Shelf fetches the repository icon, latest release metadata, and matching Windows installer or portable asset.",
+                "Shelf fetches the repository icon, latest release metadata, and matching package for Windows, macOS, or Linux.",
             ),
             (
                 "3",
@@ -326,7 +395,7 @@ fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl
                 "1",
                 "more",
                 "Open the app menu",
-                "Click ··· on any personal app card or inside its Details drawer and choose Remove.",
+                "Click ··· on any personal app card or on its page and choose Remove.",
             ),
             (
                 "2",
@@ -397,6 +466,7 @@ fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl
                             "Self",
                             state.workflow_scope == HelpWorkflowScope::SelfApps,
                             cx.listener(move |s, _, _, cx| {
+                                s.modal_section_anim_gen = s.modal_section_anim_gen.wrapping_add(1);
                                 s.modal = ModalState::Help(HelpState {
                                     workflow_scope: HelpWorkflowScope::SelfApps,
                                     ..state
@@ -409,6 +479,7 @@ fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl
                             "Community",
                             state.workflow_scope == HelpWorkflowScope::Community,
                             cx.listener(move |s, _, _, cx| {
+                                s.modal_section_anim_gen = s.modal_section_anim_gen.wrapping_add(1);
                                 s.modal = ModalState::Help(HelpState {
                                     workflow_scope: HelpWorkflowScope::Community,
                                     ..state
@@ -434,6 +505,7 @@ fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl
                             "Add",
                             state.workflow_kind == HelpWorkflowKind::Add,
                             cx.listener(move |s, _, _, cx| {
+                                s.modal_section_anim_gen = s.modal_section_anim_gen.wrapping_add(1);
                                 s.modal = ModalState::Help(HelpState {
                                     workflow_kind: HelpWorkflowKind::Add,
                                     ..state
@@ -446,6 +518,7 @@ fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl
                             "Remove",
                             state.workflow_kind == HelpWorkflowKind::Remove,
                             cx.listener(move |s, _, _, cx| {
+                                s.modal_section_anim_gen = s.modal_section_anim_gen.wrapping_add(1);
                                 s.modal = ModalState::Help(HelpState {
                                     workflow_kind: HelpWorkflowKind::Remove,
                                     ..state
@@ -460,76 +533,81 @@ fn render_catalog_workflow(state: HelpState, cx: &mut Context<ShelfApp>) -> impl
             div()
                 .flex()
                 .flex_col()
-                .children(steps.iter().enumerate().map(|(idx, (num, icon, title, desc))| {
-                    let is_last = idx == last_idx;
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(14.))
-                        .child(
+                .children(
+                    steps
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (num, icon, title, desc))| {
+                            let is_last = idx == last_idx;
                             div()
-                                .w(px(28.))
-                                .flex_shrink_0()
                                 .flex()
-                                .flex_col()
-                                .items_center()
+                                .flex_row()
+                                .gap(px(14.))
                                 .child(
                                     div()
-                                        .size(px(26.))
+                                        .w(px(28.))
                                         .flex_shrink_0()
-                                        .rounded(px(RADIUS_FULL))
-                                        .bg(c_alpha(PRIMARY, 0.12))
                                         .flex()
+                                        .flex_col()
                                         .items_center()
-                                        .justify_center()
-                                        .font_family(FONT_MONO)
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c(PRIMARY))
-                                        .child(*num),
-                                )
-                                .when(!is_last, |col| {
-                                    col.child(
-                                        div()
-                                            .flex_1()
-                                            .w(px(1.))
-                                            .my(px(4.))
-                                            .bg(hairline_default()),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .when(!is_last, |el| el.pb(px(18.)))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(7.))
                                         .child(
                                             div()
-                                                .text_size(px(14.))
+                                                .size(px(26.))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_FULL))
+                                                .bg(c_alpha(PRIMARY, 0.12))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(c(TEXT_INK))
-                                                .child(*title),
+                                                .text_color(c(PRIMARY))
+                                                .child(*num),
                                         )
-                                        .child(svg_icon(icon, 13., c(TEXT_MUTED))),
+                                        .when(!is_last, |col| {
+                                            col.child(
+                                                div()
+                                                    .flex_1()
+                                                    .w(px(1.))
+                                                    .my(px(4.))
+                                                    .bg(hairline_default()),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(13.))
-                                        .line_height(px(19.))
-                                        .text_color(c(TEXT_MUTED))
-                                        .child(*desc),
-                                ),
-                        )
-                })),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(!is_last, |el| el.pb(px(18.)))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(7.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(c(TEXT_INK))
+                                                        .child(*title),
+                                                )
+                                                .child(svg_icon(icon, 13., c(TEXT_MUTED))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .line_height(px(19.))
+                                                .text_color(c(TEXT_MUTED))
+                                                .child(*desc),
+                                        ),
+                                )
+                        }),
+                ),
         )
 }
 
@@ -555,9 +633,9 @@ fn render_catalog_standards(cx: &mut Context<ShelfApp>) -> impl IntoElement {
         ),
         (
             "download",
-            "Windows Setup Installer",
-            "x64 NSIS/MSI with silent install, uninstall & Open with.",
-            "NSIS / MSI",
+            "Cross-Platform Packages",
+            "Windows NSIS/MSI, macOS DMG/App/PKG, or Linux AppImage/Tarball/DEB/RPM.",
+            "Win / Mac / Linux",
         ),
         (
             "shield",
@@ -661,26 +739,50 @@ fn render_catalog_standards(cx: &mut Context<ShelfApp>) -> impl IntoElement {
                         .child(svg_icon("external-link", 11., c(TEXT_MUTED))),
                 ),
         )
-        .children(rows.iter().enumerate().map(|(idx, (icon, title, desc, spec))| {
-            compact_list_row(
-                idx > 0,
-                icon,
-                c_alpha(SEMANTIC_POSITIVE, 0.10),
-                c(SEMANTIC_POSITIVE),
-                title,
-                desc,
-                Some(spec),
-            )
-        }))
+        .children(
+            rows.iter()
+                .enumerate()
+                .map(|(idx, (icon, title, desc, spec))| {
+                    compact_list_row(
+                        idx > 0,
+                        icon,
+                        c_alpha(SEMANTIC_POSITIVE, 0.10),
+                        c(SEMANTIC_POSITIVE),
+                        title,
+                        desc,
+                        Some(spec),
+                    )
+                }),
+        )
 }
 
 fn render_catalog_tiers() -> impl IntoElement {
     let rows: &[(&str, &str, &str)] = &[
-        ("Visibility", "Private to this device", "Shared with all Shelf users"),
-        ("Approval", "None — instant add", "CI checks & @devDocs404 review"),
-        ("Repositories", "Public or private repos", "Public open-source repos only"),
-        ("Packaging", "Portable .zip/.exe, NSIS, MSI", "NSIS or MSI x64 + checksums"),
-        ("Sync & Backup", "Manual JSON export/import", "Auto-synced catalog updates"),
+        (
+            "Visibility",
+            "Private to this device",
+            "Shared with all Shelf users",
+        ),
+        (
+            "Approval",
+            "None — instant add",
+            "CI checks & @devDocs404 review",
+        ),
+        (
+            "Repositories",
+            "Public or private repos",
+            "Public open-source repos only",
+        ),
+        (
+            "Packaging",
+            "Portable .zip/.exe, NSIS, MSI",
+            "NSIS or MSI x64 + checksums",
+        ),
+        (
+            "Sync & Backup",
+            "Manual JSON export/import",
+            "Auto-synced catalog updates",
+        ),
     ];
 
     div()
@@ -801,8 +903,8 @@ fn render_github_access(cx: &mut Context<ShelfApp>) -> impl IntoElement {
             "shield",
             c_alpha(SEMANTIC_POSITIVE, 0.10),
             c(SEMANTIC_POSITIVE),
-            "Windows DPAPI Storage",
-            "Encrypted using your Windows user profile before saving. You can replace or revoke it anytime in Settings.",
+            "OS-Native Secure Storage",
+            "Stored in Windows DPAPI, macOS Keychain, or Linux Secret Service before saving. Replace or revoke anytime in Settings.",
             Some("Local only"),
         ))
         .child(
@@ -844,8 +946,8 @@ fn render_privacy_policy() -> impl IntoElement {
         ),
         (
             "shield",
-            "Local data & DPAPI encryption",
-            "Settings, installed app records, icons, and caches stay on your PC. GitHub tokens are encrypted via Windows DPAPI and omitted from backups.",
+            "Local data & OS keychain",
+            "Settings, installed app records, icons, and caches stay on your device. GitHub tokens use Windows DPAPI, macOS Keychain, or Linux Secret Service and are omitted from backups.",
         ),
         (
             "check-circle",
@@ -885,7 +987,16 @@ fn list_row(
     desc: &'static str,
     spec: Option<&'static str>,
 ) -> impl IntoElement {
-    list_row_padded(12., with_border_top, icon, badge_bg, icon_col, title, desc, spec)
+    list_row_padded(
+        12.,
+        with_border_top,
+        icon,
+        badge_bg,
+        icon_col,
+        title,
+        desc,
+        spec,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,7 +1009,16 @@ fn compact_list_row(
     desc: &'static str,
     spec: Option<&'static str>,
 ) -> impl IntoElement {
-    list_row_padded(9., with_border_top, icon, badge_bg, icon_col, title, desc, spec)
+    list_row_padded(
+        9.,
+        with_border_top,
+        icon,
+        badge_bg,
+        icon_col,
+        title,
+        desc,
+        spec,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -983,7 +1103,7 @@ fn seg_pill(
         .h(px(26.))
         .px(px(12.))
         .rounded(px(RADIUS_FULL))
-        .when(active, |s| s.bg(c(BG_CANVAS)).shadow(elevation_shadow()))
+        .when(active, |s| s.bg(c(BG_SELECTED)).shadow(elevation_shadow()))
         .flex()
         .items_center()
         .text_size(px(12.))
@@ -1016,13 +1136,6 @@ fn sidebar_item(
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .when(active, |s| {
-            s.bg(c(BG_CANVAS))
-                .border_1()
-                .border_color(hairline_soft())
-                .shadow(elevation_shadow())
-        })
-        .when(!active, |s| s.border_1().border_color(rgba(0x00000000)))
         .text_size(px(13.))
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -1033,10 +1146,14 @@ fn sidebar_item(
         .hover(|s| s.text_color(c(TEXT_INK)))
         .cursor_pointer()
         .on_click(cx.listener(move |s, _, _, cx| {
-            s.modal = ModalState::Help(HelpState {
-                section: target,
-                ..state
-            });
+            if state.section != target {
+                s.prev_help_section = state.section;
+                s.modal_section_anim_gen = s.modal_section_anim_gen.wrapping_add(1);
+                s.modal = ModalState::Help(HelpState {
+                    section: target,
+                    ..state
+                });
+            }
             cx.notify();
         }))
         .child(svg_icon(

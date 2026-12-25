@@ -1,56 +1,52 @@
 use super::{
-    close_modal_btn, field_label, helper_caption, input_box, primary_btn_stateful, secondary_btn,
-    secondary_btn_stateful, wrap_centered_modal,
+    close_modal_btn, field_label, helper_caption, input_box, primary_btn_stateful, scroll_body,
+    secondary_btn, secondary_btn_stateful, wrap_centered_modal,
 };
 use crate::ui::{
     app::{
         AddAppDraft, AddDetailsSubtab, AddModalTab, HelpSection, HelpState, HelpWorkflowKind,
         HelpWorkflowScope, ModalState, ShelfApp,
     },
+    motion,
     theme::{
-        ACCENT_STAR, BG_CANVAS, BG_SURFACE_SOFT, FONT_MONO, INK_BTN_BG, INK_BTN_TEXT, PRIMARY,
-        RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE,
-        TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow, hairline_default, hairline_soft,
-        parse_hex_rgb, svg_icon, with_alpha,
+        ACCENT_STAR, BG_CANVAS, BG_SELECTED, BG_SURFACE_SOFT, FONT_MONO, INK_BTN_BG, INK_BTN_TEXT,
+        PRIMARY, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SEMANTIC_NEGATIVE,
+        SEMANTIC_POSITIVE, TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow, hairline_default,
+        hairline_soft, parse_hex_rgb, svg_icon, with_alpha,
     },
 };
-use gpui::{Animation, AnimationExt as _, bounce, ease_in_out, prelude::*, *};
+use gpui::{prelude::*, *};
 use shelf::{
     core::{
         catalog,
         github::{GITHUB_CREATE_TOKEN_URL, validate_https_url},
         model::{
-            AppSource, CatalogApp, InstallKind, format_bytes, format_compact_count,
-            normalize_repo_slug, unique_valid_app_id, validate_catalog_app,
+            AppSource, CatalogApp, InstallKind, PlatformSourceConfig, TargetOs, format_bytes,
+            format_compact_count, normalize_repo_slug, unique_valid_app_id, validate_catalog_app,
+            validate_filename,
         },
         storage,
     },
     platform,
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::{BTreeMap, BTreeSet};
 
 const ACCENT_PALETTE: &[&str] = &[
-    "#FF385C", "#222222", "#3B82F6", "#168D53", "#D97706", "#7C3AED", "#0D9488",
+    "#FF385C", "#222222", "#58A6FF", "#168D53", "#D97706", "#7C3AED", "#0D9488",
 ];
 
 const STANDARD_CATEGORIES: &[&str] = &[
     "Browser",
     "Capture",
     "Communication",
+    "Design",
     "Developer",
+    "Editors",
     "Media",
     "Networking",
     "Productivity",
     "Terminal",
     "Utilities",
-];
-
-const INSTALL_KINDS: &[InstallKind] = &[
-    InstallKind::Auto,
-    InstallKind::PortableExe,
-    InstallKind::PortableZip,
-    InstallKind::NsisInstaller,
-    InstallKind::MsiInstaller,
 ];
 
 fn parse_asset_patterns(raw: &str) -> Vec<String> {
@@ -109,6 +105,8 @@ fn build_draft_app(
     asset_patterns_raw: &str,
     executable_raw: &str,
     install_kind: InstallKind,
+    packaging_os: TargetOs,
+    existing_platforms: &BTreeMap<TargetOs, PlatformSourceConfig>,
 ) -> Result<CatalogApp, String> {
     let repo = normalize_repo_slug(repo_raw)?;
     let (owner, repo_name) = repo.split_once('/').unwrap_or((&repo, &repo));
@@ -133,11 +131,23 @@ fn build_draft_app(
     };
 
     let exe_trimmed = executable_raw.trim();
+    if !exe_trimmed.is_empty() {
+        validate_filename(exe_trimmed)?;
+    }
     let executable = if exe_trimmed.is_empty() {
         None
     } else {
         Some(exe_trimmed.to_string())
     };
+    let parsed_patterns = parse_asset_patterns(asset_patterns_raw);
+
+    let mut platforms = existing_platforms.clone();
+    if !parsed_patterns.is_empty() || executable.is_some() || install_kind != InstallKind::Auto {
+        let entry = platforms.entry(packaging_os).or_default();
+        entry.asset_patterns = parsed_patterns.clone();
+        entry.executable = executable.clone();
+        entry.install_kind = install_kind;
+    }
 
     let icon_trimmed = icon_url_raw.trim();
     let icon_url = if icon_trimmed.is_empty() {
@@ -196,14 +206,16 @@ fn build_draft_app(
         homepage,
         source: AppSource::GithubRelease {
             repo,
-            asset_patterns: parse_asset_patterns(asset_patterns_raw),
+            asset_patterns: parsed_patterns,
             exclude_patterns,
             checksum_patterns,
             executable,
             install_kind,
             silent_args,
+            platforms,
         },
         user_added: true,
+        from_personal_sync: false,
     };
     validate_catalog_app(&app)?;
     Ok(app)
@@ -250,6 +262,7 @@ pub(super) fn render_add_app_modal(
     let name_val = draft.name_input.read(cx).value().to_string();
     let tag_val = draft.tagline_input.read(cx).value().to_string();
     let icon_val = draft.icon_url_input.read(cx).value().to_string();
+    let exe_val = draft.executable_input.read(cx).value().to_string();
     let add_validation = validate_add_fields(
         is_edit,
         probing,
@@ -259,11 +272,21 @@ pub(super) fn render_add_app_modal(
         &selected_category,
         &tag_val,
         &icon_val,
-    );
+    )
+    .and_then(|()| {
+        let exe_trimmed = exe_val.trim();
+        if !exe_trimmed.is_empty() && validate_filename(exe_trimmed).is_err() {
+            Err("Invalid executable filename")
+        } else {
+            Ok(())
+        }
+    });
     let can_save = add_validation.is_ok();
 
     let req_name_val = draft.request_name_input.read(cx).value().to_string();
     let req_repo_val = draft.request_repo_input.read(cx).value().to_string();
+    let req_platforms = draft.request_platforms.clone();
+    let packaging_os = draft.packaging_os;
     let req_validation = if !has_token {
         Err("GitHub token required")
     } else if submitting_request {
@@ -272,6 +295,8 @@ pub(super) fn render_add_app_modal(
         Err("App name is required")
     } else if normalize_repo_slug(&req_repo_val).is_err() {
         Err("Enter a valid GitHub repo")
+    } else if req_platforms.is_empty() {
+        Err("Select at least one platform")
     } else {
         Ok(())
     };
@@ -362,6 +387,7 @@ pub(super) fn render_add_app_modal(
         .id("add-app-dialog")
         .w(px(560.))
         .max_w_full()
+        .max_h_full()
         .rounded(px(RADIUS_LG))
         .bg(c(BG_CANVAS))
         .border_1()
@@ -383,6 +409,7 @@ pub(super) fn render_add_app_modal(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .px(px(24.))
                 .pt(px(20.))
                 .pb(px(16.))
@@ -464,7 +491,7 @@ pub(super) fn render_add_app_modal(
                     )
                 }),
         )
-        .child(match active_tab {
+        .child(scroll_body("add-app-scroll", match active_tab {
             AddModalTab::RequestCommunity => {
                 if !has_token || show_token_editor {
                     div()
@@ -610,6 +637,63 @@ pub(super) fn render_add_app_modal(
                                 .gap(px(6.))
                                 .child(field_label("GitHub repository"))
                                 .child(input_box(&draft.request_repo_input, req_repo_focused)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(field_label("Target platforms"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .children(TargetOs::all().into_iter().map(|os| {
+                                            let selected = req_platforms.contains(&os);
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "req-os-{}",
+                                                    os.label()
+                                                )))
+                                                .h(px(30.))
+                                                .px(px(12.))
+                                                .rounded(px(RADIUS_FULL))
+                                                .bg(if selected {
+                                                    c(INK_BTN_BG)
+                                                } else {
+                                                    c(BG_CANVAS)
+                                                })
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    c(INK_BTN_BG)
+                                                } else {
+                                                    hairline_default()
+                                                })
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if selected {
+                                                    c(INK_BTN_TEXT)
+                                                } else {
+                                                    c(TEXT_INK)
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |s, _, _, cx| {
+                                                    if let ModalState::AddApp(d) = &mut s.modal {
+                                                        if d.request_platforms.contains(&os) {
+                                                            d.request_platforms.remove(&os);
+                                                        } else {
+                                                            d.request_platforms.insert(os);
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .child(os.label())
+                                        })),
+                                ),
                         )
                         .child(
                             div()
@@ -826,8 +910,54 @@ pub(super) fn render_add_app_modal(
                                     ),
                             )
                             .child(helper_caption(
-                                "Paste any GitHub URL or owner/repo and press Enter. Shelf automatically detects the icon, latest release, and Windows package.",
+                                "Paste any GitHub URL or owner/repo and press Enter. Shelf automatically detects the icon, latest release, and matching package for your OS.",
                             )),
+                    )
+                    .child(
+                        div()
+                            .id("add-open-personal-sync")
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(RADIUS_SM))
+                            .bg(c(BG_CANVAS))
+                            .border_1()
+                            .border_color(hairline_default())
+                            .hover(|s| s.border_color(c(TEXT_INK)))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.open_settings_section(
+                                    crate::ui::app::SettingsSection::Catalog,
+                                    window,
+                                    cx,
+                                );
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(svg_icon("globe", 14., c(PRIMARY)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .line_height(px(18.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(TEXT_INK))
+                                            .child("Have your own shelf.json on GitHub? Sync My Apps across Windows, macOS & Linux"),
+                                    ),
+                            )
+                            .child(svg_icon("chevron-right", 14., c(TEXT_MUTED))),
                     )
                 })
                 .when(stage_two_visible && !probing, |el| {
@@ -958,6 +1088,34 @@ pub(super) fn render_add_app_modal(
                                                         }),
                                                 ),
                                         ),
+                                )
+                                .when_some(
+                                    probed_release
+                                        .as_ref()
+                                        .filter(|r| !r.detected_oses.is_empty()),
+                                    |b, rel| {
+                                        b.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .children(rel.detected_oses.iter().map(|os| {
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(RADIUS_FULL))
+                                                        .bg(c(BG_CANVAS))
+                                                        .border_1()
+                                                        .border_color(hairline_default())
+                                                        .font_family(FONT_MONO)
+                                                        .text_size(px(10.))
+                                                        .text_color(c(TEXT_MUTED))
+                                                        .child(os.short_label())
+                                                })),
+                                        )
+                                    },
                                 )
                                 .when(draft.probed_from_manifest, |b| {
                                     b.child(
@@ -1111,6 +1269,54 @@ pub(super) fn render_add_app_modal(
                             .child(
                                 div()
                                     .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .children(TargetOs::all().into_iter().map(|os| {
+                                        let active = packaging_os == os;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "pkg-os-{}",
+                                                os.label()
+                                            )))
+                                            .h(px(28.))
+                                            .px(px(12.))
+                                            .rounded(px(RADIUS_FULL))
+                                            .bg(if active {
+                                                c(BG_SURFACE_SOFT)
+                                            } else {
+                                                c(BG_CANVAS)
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                c(TEXT_INK)
+                                            } else {
+                                                hairline_soft()
+                                            })
+                                            .text_size(px(12.))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active {
+                                                c(TEXT_INK)
+                                            } else {
+                                                c(TEXT_MUTED)
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .on_click(cx.listener(move |s, _, window, cx| {
+                                                s.switch_add_packaging_os(os, window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(os.label())
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
                                     .flex_col()
                                     .gap(px(6.))
                                     .child(field_label("Install type"))
@@ -1120,7 +1326,11 @@ pub(super) fn render_add_app_modal(
                                             .flex_row()
                                             .flex_wrap()
                                             .gap(px(6.))
-                                            .children(INSTALL_KINDS.iter().copied().map(|kind| {
+                                            .children(
+                                                InstallKind::available_for_os(packaging_os)
+                                                    .iter()
+                                                    .copied()
+                                                    .map(|kind| {
                                                 let active = selected_kind == kind;
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -1177,9 +1387,17 @@ pub(super) fn render_add_app_modal(
                                     .gap(px(6.))
                                     .child(field_label("Asset filename patterns (optional)"))
                                     .child(input_box(&draft.asset_pattern_input, asset_focused))
-                                    .child(helper_caption(
-                                        "Comma-separated globs like *win*x64*.zip or *setup.exe.",
-                                    )),
+                                    .child(helper_caption(match packaging_os {
+                                        TargetOs::Windows => {
+                                            "Comma-separated globs like *win*x64*.zip or *setup.exe."
+                                        }
+                                        TargetOs::Macos => {
+                                            "Comma-separated globs like *macos*universal*.dmg or *.app.tar.gz."
+                                        }
+                                        TargetOs::Linux => {
+                                            "Comma-separated globs like *linux*x86_64*.AppImage or *.tar.gz."
+                                        }
+                                    })),
                             )
                             .child(
                                 div()
@@ -1193,10 +1411,11 @@ pub(super) fn render_add_app_modal(
                     })
                 })
                 .into_any_element(),
-        })
+        }))
         .child(
             // Fixed footer (transparent so rounded bottom corners stay clean)
             div()
+                .flex_shrink_0()
                 .px(px(24.))
                 .py(px(16.))
                 .border_t_1()
@@ -1265,7 +1484,7 @@ pub(super) fn render_add_app_modal(
                 ),
         );
 
-    wrap_centered_modal("add", dialog, cx)
+    wrap_centered_modal("add", app_state.modal_anim_gen, dialog, cx)
 }
 
 pub(super) fn smooth_progress_card(
@@ -1302,9 +1521,7 @@ pub(super) fn smooth_progress_card(
                                 .bg(c(PRIMARY))
                                 .with_animation(
                                     SharedString::from(format!("{anim_id}-dot")),
-                                    Animation::new(Duration::from_millis(900))
-                                        .repeat()
-                                        .with_easing(bounce(ease_in_out)),
+                                    motion::pulsing(900),
                                     |el, delta| el.opacity(0.35 + delta * 0.65),
                                 ),
                         )
@@ -1343,13 +1560,9 @@ pub(super) fn smooth_progress_card(
                         .w(relative(0.35))
                         .rounded(px(RADIUS_FULL))
                         .bg(c(PRIMARY))
-                        .with_animation(
-                            anim_id,
-                            Animation::new(Duration::from_millis(1200))
-                                .repeat()
-                                .with_easing(bounce(ease_in_out)),
-                            |el, delta| el.left(relative(delta * 0.65)),
-                        ),
+                        .with_animation(anim_id, motion::pulsing(1200), |el, delta| {
+                            el.left(relative(delta * 0.65))
+                        }),
                 ),
         )
 }
@@ -1460,12 +1673,7 @@ fn render_category_dropdown(
                         }))
                         .child(opt.clone())
                         .when(is_active, |row| {
-                            row.child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded(px(RADIUS_FULL))
-                                    .bg(c(PRIMARY)),
-                            )
+                            row.child(div().size(px(6.)).rounded(px(RADIUS_FULL)).bg(c(PRIMARY)))
                         })
                 }));
 
@@ -1494,7 +1702,7 @@ fn top_mode_pill(
         .flex_1()
         .h(px(32.))
         .rounded(px(RADIUS_FULL))
-        .when(active, |s| s.bg(c(BG_CANVAS)).shadow(elevation_shadow()))
+        .when(active, |s| s.bg(c(BG_SELECTED)).shadow(elevation_shadow()))
         .flex()
         .items_center()
         .justify_center()
@@ -1543,12 +1751,7 @@ fn subtab_btn(
         .on_click(on_click)
         .child(label)
         .when(alert_dot, |el| {
-            el.child(
-                div()
-                    .size(px(6.))
-                    .rounded(px(RADIUS_FULL))
-                    .bg(c(PRIMARY)),
-            )
+            el.child(div().size(px(6.)).rounded(px(RADIUS_FULL)).bg(c(PRIMARY)))
         })
 }
 
@@ -1575,6 +1778,8 @@ fn read_draft_candidate(s: &ShelfApp, cx: &App) -> Result<CatalogApp, String> {
         &d.asset_pattern_input.read(cx).value(),
         &d.executable_input.read(cx).value(),
         d.install_kind,
+        d.packaging_os,
+        &d.platform_configs,
     )
 }
 
@@ -1710,7 +1915,8 @@ fn save_add_or_edit_modal(s: &mut ShelfApp, cx: &mut Context<ShelfApp>) {
 #[cfg(test)]
 mod tests {
     use super::{build_draft_app, parse_asset_patterns, validate_add_fields};
-    use shelf::core::model::{AppSource, CatalogApp, InstallKind};
+    use shelf::core::model::{AppSource, CatalogApp, InstallKind, TargetOs};
+    use std::collections::BTreeMap;
 
     fn sample_base() -> CatalogApp {
         CatalogApp {
@@ -1730,8 +1936,10 @@ mod tests {
                 executable: Some("old.exe".into()),
                 install_kind: InstallKind::Auto,
                 silent_args: Some(vec!["/S".into()]),
+                platforms: BTreeMap::new(),
             },
             user_added: true,
+            from_personal_sync: false,
         }
     }
 
@@ -1760,15 +1968,42 @@ mod tests {
             .is_ok()
         );
         assert_eq!(
-            validate_add_fields(false, false, false, "owner/repo", "Tool", "Utilities", "Desc", ""),
+            validate_add_fields(
+                false,
+                false,
+                false,
+                "owner/repo",
+                "Tool",
+                "Utilities",
+                "Desc",
+                ""
+            ),
             Err("Fetch a repository first")
         );
         assert_eq!(
-            validate_add_fields(false, true, true, "owner/repo", "Tool", "Utilities", "Desc", ""),
+            validate_add_fields(
+                false,
+                true,
+                true,
+                "owner/repo",
+                "Tool",
+                "Utilities",
+                "Desc",
+                ""
+            ),
             Err("Wait for fetch to finish")
         );
         assert_eq!(
-            validate_add_fields(true, false, false, "owner/repo", "  ", "Utilities", "Desc", ""),
+            validate_add_fields(
+                true,
+                false,
+                false,
+                "owner/repo",
+                "  ",
+                "Utilities",
+                "Desc",
+                ""
+            ),
             Err("Display name is required")
         );
         assert_eq!(
@@ -1776,7 +2011,16 @@ mod tests {
             Err("Select a category")
         );
         assert_eq!(
-            validate_add_fields(true, false, false, "owner/repo", "Tool", "Utilities", "", ""),
+            validate_add_fields(
+                true,
+                false,
+                false,
+                "owner/repo",
+                "Tool",
+                "Utilities",
+                "",
+                ""
+            ),
             Err("Tagline is required")
         );
         assert_eq!(
@@ -1808,6 +2052,8 @@ mod tests {
             "*new*.exe",
             "new.exe",
             InstallKind::PortableExe,
+            TargetOs::Windows,
+            &BTreeMap::new(),
         )
         .unwrap();
 
@@ -1828,6 +2074,7 @@ mod tests {
             executable,
             install_kind,
             silent_args,
+            platforms,
         } = edited.source;
         assert_eq!(repo, "owner/my-tool");
         assert_eq!(asset_patterns, vec!["*new*.exe"]);
@@ -1836,6 +2083,7 @@ mod tests {
         assert_eq!(executable.as_deref(), Some("new.exe"));
         assert_eq!(install_kind, InstallKind::PortableExe);
         assert_eq!(silent_args, Some(vec!["/S".into()]));
+        assert!(platforms.contains_key(&TargetOs::Windows));
 
         let invalid = build_draft_app(
             Some(&base),
@@ -1848,6 +2096,8 @@ mod tests {
             "",
             "",
             InstallKind::Auto,
+            TargetOs::Windows,
+            &BTreeMap::new(),
         );
         assert!(invalid.is_err());
     }

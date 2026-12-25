@@ -28,8 +28,9 @@ fn main() -> std::process::ExitCode {
             "Shelf v{} — Standalone Rust App Launcher",
             shelf::core::self_update::current_version()
         );
+        let bin_name = if cfg!(windows) { "shelf.exe" } else { "shelf" };
         println!(
-            "Usage: shelf.exe [--version] [--cleanup-old] [--wait-pid <pid>] [--data-dir <path>]"
+            "Usage: {bin_name} [--version] [--cleanup-old] [--wait-pid <pid>] [--data-dir <path>]"
         );
         return std::process::ExitCode::SUCCESS;
     }

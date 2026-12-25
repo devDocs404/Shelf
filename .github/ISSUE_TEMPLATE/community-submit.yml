@@ -7,10 +7,13 @@ body:
     attributes:
       value: |
         All Community apps follow one unified standard documented in `CONTRIBUTING.md`:
-        - Public GitHub repository with an open-source license
+        - Public GitHub repository with an open-source SPDX license
         - Root `shelf.json` manifest matching `catalog/manifest-schema.json`
         - Square PNG logo (`128x128` to `512x512`, recommended `256x256`, `<= 512 KB`)
-        - Windows setup installer (`nsis_installer` or `msi_installer`) with silent install/uninstall and native Windows **Open with** / `App Paths` registration
+        - Native release installer for each declared OS:
+          - **Windows:** `nsis_installer` or `msi_installer` (silent install/uninstall + App Paths)
+          - **macOS:** `macos_dmg`, `macos_app_zip`, or `macos_pkg`
+          - **Linux:** `linux_appimage`, `linux_tarball`, `linux_deb`, or `linux_rpm`
         - Companion SHA-256 checksum file on GitHub Releases
 
         Personal/self-hosted apps can be added directly inside Shelf with no approval required.
@@ -29,7 +32,7 @@ body:
     id: repo
     attributes:
       label: GitHub repository
-      description: Public `owner/repo` slug containing `shelf.json` and Windows setup installer releases.
+      description: Public `owner/repo` slug containing `shelf.json` and release assets.
       placeholder: owner/my-app
     validations:
       required: true
@@ -47,7 +50,7 @@ body:
     id: notes
     attributes:
       label: Notes
-      description: Context for maintainers (installer silent flags, checksum format, or reason for update).
+      description: Context for maintainers (supported platforms, silent flags, checksum format, or reason for update).
     validations:
       required: false
 
@@ -58,7 +61,7 @@ body:
       options:
         - label: Repository is public, open source, and contains a valid root `shelf.json` manifest
           required: true
-        - label: Release includes a Windows setup installer (`nsis_installer` or `msi_installer`) that registers **Open with** / `App Paths`
+        - label: Release includes supported native packages for every declared platform
           required: true
         - label: Logo is a square PNG (`128-512px`, `<= 512 KB`) served over HTTPS
           required: true
