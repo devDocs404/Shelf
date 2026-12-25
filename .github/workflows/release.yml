@@ -53,8 +53,7 @@ jobs:
             dist/Shelf-windows-x86_64.exe.sha256
 
   build-macos:
-    # Builds for both kinds of Mac. GitHub is often short of the Apple silicon ones.
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
