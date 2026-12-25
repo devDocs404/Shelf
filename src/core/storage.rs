@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_token_migrates_out_of_config_json() {
+    fn token_migrates_out_of_config_json() {
         let tmp = TempDir::new().unwrap();
         let paths = StoragePaths::resolve(Some(tmp.path()), None);
         paths.ensure_dirs().unwrap();
@@ -677,6 +677,8 @@ mod tests {
 
         let cfg = load_config_and_token(&paths).unwrap();
         assert_eq!(cfg.github_token.as_deref(), Some("ghp_test_secret_12345"));
+        // Elsewhere the token goes to the system's keyring.
+        #[cfg(windows)]
         assert!(paths.secrets_file.exists());
 
         // Ensure config.json no longer stores the secret in plaintext.
@@ -684,14 +686,14 @@ mod tests {
         assert!(!rewritten.contains("ghp_test_secret_12345"));
         assert!(!rewritten.contains("github_token"));
 
-        // Reloading reads token cleanly from secrets.dpapi.
+        // Reloading reads the token from where it went.
         let reloaded = load_config_and_token(&paths).unwrap();
         assert_eq!(
             reloaded.github_token.as_deref(),
             Some("ghp_test_secret_12345")
         );
 
-        // Removing token deletes secrets.dpapi.
+        // Removing the token leaves nothing behind.
         save_github_token(&paths, None).unwrap();
         assert!(!paths.secrets_file.exists());
         assert_eq!(load_github_token(&paths), None);
