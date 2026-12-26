@@ -21,6 +21,7 @@ Shelf now runs on macOS and Linux as well as Windows, with a new look.
 
 **Good to know**
 
+- **Updating from 0.2.0 or earlier:** those versions don't offer this update by themselves. Download 0.3.0 from the release page, or open Settings, enter `devDocs404/Shelf` under **Shelf update repository**, save, and press the update button that appears at the bottom of the window. From 0.3.0 on, Shelf finds its own updates.
 - The macOS app is not notarized by Apple. The first time, open it, then choose **Open Anyway** in System Settings → Privacy & Security.
 - On Linux, Shelf needs a graphics driver with Vulkan support.
-- To update the `.deb`, `.rpm` or Arch package, download the new one. The other versions update themselves.
+- To update the `.deb`, `.rpm` or Arch package, download the new one. The other downloads update themselves from 0.3.0 on.
