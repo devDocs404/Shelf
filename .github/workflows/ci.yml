@@ -23,7 +23,8 @@ jobs:
           - name: Windows
             os: windows-latest
           - name: macOS
-            os: macos-latest
+            # Slower, but GitHub is short of Apple silicon Macs.
+            os: macos-26-intel
           - name: Linux (Ubuntu 22.04)
             os: ubuntu-22.04
 
@@ -50,9 +51,9 @@ jobs:
             libdbus-1-dev \
             pkg-config
 
-      - name: Add x86_64 macOS target
+      - name: Add Apple silicon target
         if: runner.os == 'macOS'
-        run: rustup target add x86_64-apple-darwin
+        run: rustup target add aarch64-apple-darwin
 
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -61,9 +62,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --locked
 
-      - name: Check macOS Intel build
+      - name: Check Apple silicon build
         if: runner.os == 'macOS'
-        run: cargo check --target x86_64-apple-darwin --locked
+        run: cargo check --target aarch64-apple-darwin --locked
 
   validate-catalog:
     runs-on: ubuntu-latest
