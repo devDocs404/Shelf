@@ -4,8 +4,10 @@ use gpui::{
 };
 use gpui_component::Theme;
 use shelf::core::model::ThemeMode;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
+use std::time::SystemTime;
+use suite_theme::{Mode, ink_on, mix, shared};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesignPalette {
@@ -294,11 +296,74 @@ pub fn apply_theme_mode(mode: ThemeMode) -> bool {
 }
 
 pub fn active_palette() -> DesignPalette {
-    if is_light() {
-        LIGHT_PALETTE
-    } else {
-        DARK_PALETTE
+    let light = is_light();
+    let suite = SUITE.read().ok().and_then(|s| s.1);
+    match suite {
+        Some(p) => p[usize::from(!light)],
+        None if light => LIGHT_PALETTE,
+        None => DARK_PALETTE,
     }
+}
+
+/// The shared theme file as last read: its stamp, and the light and dark palettes made from it.
+type Suite = (Option<(SystemTime, u64)>, Option<[DesignPalette; 2]>);
+static SUITE: RwLock<Suite> = RwLock::new((None, None));
+
+/// Reads the suite's theme file again if it, or the setting, changed. True if colors may differ.
+pub fn sync_suite_theme(on: bool) -> bool {
+    let stamp = if on { shared::stamp() } else { None };
+    let Ok(mut suite) = SUITE.write() else {
+        return false;
+    };
+    if suite.0 == stamp {
+        return false;
+    }
+    let file = stamp.and_then(|_| shared::load(suite_tokens::App::Shelf));
+    *suite = (
+        stamp,
+        file.map(|(file, _)| {
+            [
+                over(LIGHT_PALETTE, &file, Mode::Light),
+                over(DARK_PALETTE, &file, Mode::Dark),
+            ]
+        }),
+    );
+    true
+}
+
+/// Shelf's palette with the colors the shared file names.
+fn over(mut p: DesignPalette, file: &shared::Shared, mode: Mode) -> DesignPalette {
+    let get = |key| file.color(suite_tokens::App::Shelf, mode, key);
+    let set = |slot: &mut u32, key| *slot = get(key).unwrap_or(*slot);
+    set(&mut p.page, "bg");
+    set(&mut p.canvas, "surface");
+    set(&mut p.surface_soft, "surface_2");
+    set(&mut p.surface_strong, "surface_3");
+    set(&mut p.selected, if mode == Mode::Light { "surface" } else { "surface_3" });
+    set(&mut p.hairline, "border");
+    set(&mut p.hairline_soft, "border");
+    set(&mut p.border_strong, "border_strong");
+    set(&mut p.ink, "text");
+    set(&mut p.body, "text_2");
+    set(&mut p.muted, "text_3");
+    set(&mut p.ink_btn_bg, "text");
+    set(&mut p.ink_btn_text, "bg");
+    set(&mut p.star, "text");
+    set(&mut p.success, "ok");
+    set(&mut p.update, "warn");
+    if let Some(accent) = get("accent_text") {
+        // Shelf uses its green for text and for fills, so take the readable shade.
+        p.primary = accent;
+        p.primary_active = mix(accent, p.ink, 0.2);
+        p.primary_disabled = mix(p.canvas, accent, 0.4);
+        p.on_primary = ink_on(accent);
+    }
+    if let Some(error) = get("error") {
+        p.error = error;
+        p.error_hover = mix(error, p.ink, 0.2);
+        p.on_error = ink_on(error);
+    }
+    p
 }
 
 fn token_hex(tok: ColorToken, p: &DesignPalette) -> u32 {
@@ -485,7 +550,12 @@ pub fn configure_gpui_theme(cx: &mut gpui::App, mode: ThemeMode) {
     theme.colors.border = Hsla::from(rgb(p.hairline));
     theme.colors.input = Hsla::from(rgb(p.canvas));
     theme.colors.caret = Hsla::from(rgb(p.ink));
-    theme.colors.selection = Hsla::from(rgba(0x2FA36B40));
+    let own_green = [LIGHT_PALETTE.primary, DARK_PALETTE.primary].contains(&p.primary);
+    theme.colors.selection = Hsla::from(rgba(if own_green {
+        0x2FA36B40
+    } else {
+        (p.primary << 8) | 0x40
+    }));
     theme.colors.secondary = Hsla::from(rgb(p.surface_soft));
     theme.colors.secondary_hover = Hsla::from(rgb(p.surface_strong));
     theme.colors.secondary_foreground = Hsla::from(rgb(p.ink));

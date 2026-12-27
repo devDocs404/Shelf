@@ -9,7 +9,7 @@ use crate::ui::{
         BG_CANVAS, BG_SELECTED, BG_SURFACE_SOFT, FONT_MONO, KeyboardFocus as _, PRIMARY,
         RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_SM, SEMANTIC_NEGATIVE, SEMANTIC_POSITIVE,
         TEXT_INK, TEXT_MUTED, c, c_alpha, elevation_shadow, hairline_default, hairline_soft,
-        svg_icon,
+        svg_icon, sync_suite_theme,
     },
 };
 use gpui::{prelude::*, *};
@@ -126,6 +126,7 @@ pub(super) fn render_settings_modal(
 ) -> AnyElement {
     let section = draft.active_section;
     let theme_mode = draft.theme_mode;
+    let use_suite_theme = draft.use_suite_theme;
     let enable_community = draft.enable_community_apps;
     let motion_mode = draft.motion_mode;
     let check_startup = draft.check_on_startup;
@@ -338,6 +339,26 @@ pub(super) fn render_settings_modal(
                         },
                     )),
             )
+            .child(divider())
+            .child(toggle_row_with_hint(
+                "toggle-suite-theme",
+                "Use suite theme",
+                "Takes colors from the theme file shared by the suite's apps",
+                use_suite_theme,
+                app_state.toggled_switch_id == Some("toggle-suite-theme"),
+                app_state.switch_anim_gen,
+                cx.listener(|s, _, window, cx| {
+                    let ModalState::Settings(d) = &mut s.modal else {
+                        return;
+                    };
+                    d.use_suite_theme = !d.use_suite_theme;
+                    let (on, mode) = (d.use_suite_theme, d.theme_mode);
+                    sync_suite_theme(on);
+                    s.apply_theme(mode, window, cx);
+                    s.record_switch_toggle("toggle-suite-theme");
+                    cx.notify();
+                }),
+            ))
             .child(divider())
             .child(toggle_row_with_hint(
                 "toggle-startup",
@@ -1553,6 +1574,7 @@ pub(super) fn render_settings_modal(
                                 let create_shortcuts = d.create_shortcuts;
                                 let clear_token_requested = d.clear_token_requested;
                                 let next_theme_mode = d.theme_mode;
+                                let use_suite_theme = d.use_suite_theme;
                                 let motion_mode = d.motion_mode;
 
                                 let normalized = match normalize_settings_inputs(
@@ -1604,6 +1626,7 @@ pub(super) fn render_settings_modal(
                                 next_config.notify_on_updates = notify_on_updates;
                                 next_config.create_start_menu_shortcuts = create_shortcuts;
                                 next_config.theme_mode = next_theme_mode;
+                                next_config.use_suite_theme = use_suite_theme;
                                 next_config.motion_mode = motion_mode;
 
                                 let token_res = if !new_token.is_empty() {
@@ -1656,6 +1679,7 @@ pub(super) fn render_settings_modal(
                                         }
                                         s.modal = ModalState::None;
                                         window.focus(&s.focus_handle);
+                                        sync_suite_theme(s.config.use_suite_theme);
                                         s.apply_theme(s.config.theme_mode, window, cx);
                                         s.rebuild_merged_apps();
                                         s.spawn_icon_fetches();

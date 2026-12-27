@@ -718,6 +718,9 @@ pub struct ShelfConfig {
     pub shelf_self_repo: Option<String>,
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    /// Colors from the suite's shared theme file, if there is one.
+    #[serde(default = "default_true")]
+    pub use_suite_theme: bool,
     #[serde(default)]
     pub motion_mode: MotionMode,
     #[serde(default = "default_true")]
@@ -744,6 +747,7 @@ impl Default for ShelfConfig {
             create_start_menu_shortcuts: true,
             shelf_self_repo: None,
             theme_mode: ThemeMode::System,
+            use_suite_theme: true,
             motion_mode: MotionMode::System,
             notify_on_updates: true,
             window_placement: WindowPlacement::default(),

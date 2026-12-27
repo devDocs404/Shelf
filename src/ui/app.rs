@@ -20,7 +20,7 @@ use super::{
         SEMANTIC_NEGATIVE, SEMANTIC_NEGATIVE_HOVER, SEMANTIC_POSITIVE, ShelfAssets, TEXT_INK,
         TEXT_MUTED, UPDATE, WIN_CLOSE_ACTIVE, WIN_CLOSE_HOVER, active_palette, apply_theme_mode, c,
         c_alpha, configure_gpui_theme, elevation_shadow, hairline_default, hairline_soft, is_light,
-        parse_hex_rgb, set_behind_dialog, set_keyboard_nav, svg_icon,
+        parse_hex_rgb, set_behind_dialog, set_keyboard_nav, svg_icon, sync_suite_theme,
     },
 };
 use flume::{Receiver, Sender};
@@ -250,6 +250,7 @@ pub struct AddAppDraft {
 pub struct SettingsDraft {
     pub active_section: SettingsSection,
     pub theme_mode: ThemeMode,
+    pub use_suite_theme: bool,
     pub catalog_url_input: Entity<InputState>,
     pub personal_shelf_url_input: Entity<InputState>,
     pub apps_dir_input: Entity<InputState>,
@@ -780,6 +781,7 @@ impl ShelfApp {
             app.set_toast(startup_warnings.join(" · "), true);
         }
 
+        sync_suite_theme(app.config.use_suite_theme);
         configure_gpui_theme(cx, app.config.theme_mode);
         if super::theme::sync_system_appearance(window, app.config.theme_mode) {
             configure_gpui_theme(cx, app.config.theme_mode);
@@ -801,6 +803,15 @@ impl ShelfApp {
                     p.ink,
                     p.hairline_soft,
                 );
+                cx.notify();
+            }
+        })
+        .detach();
+
+        // The shared theme file may have been edited while another window had the focus.
+        cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() && sync_suite_theme(app.config.use_suite_theme) {
+                app.apply_theme(app.config.theme_mode, window, cx);
                 cx.notify();
             }
         })
@@ -958,6 +969,7 @@ impl ShelfApp {
         self.modal = ModalState::None;
         window.focus(&self.focus_handle);
         if was_settings {
+            sync_suite_theme(self.config.use_suite_theme);
             self.apply_theme(self.config.theme_mode, window, cx);
             self.apply_motion_preference(self.config.motion_mode);
         }

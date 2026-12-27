@@ -456,6 +456,7 @@ impl ShelfApp {
         self.modal = ModalState::Settings(SettingsDraft {
             active_section: SettingsSection::General,
             theme_mode: self.config.theme_mode,
+            use_suite_theme: self.config.use_suite_theme,
             motion_mode: self.config.motion_mode,
             catalog_url_input,
             personal_shelf_url_input,

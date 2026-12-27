@@ -1,0 +1,10 @@
+[package]
+name = "suite-theme"
+version = "0.1.0"
+edition = "2021"
+description = "Runtime themes for the suite: model, theme files and validation. Knows no app and no operating system."
+license = "MIT"
+publish = false
+
+[dependencies]
+suite-tokens = { path = "../suite-tokens" }
