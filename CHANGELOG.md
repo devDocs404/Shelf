@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+**New**
+
+- One theme file for all the suite's apps. Shelf takes its colors from `theme.toml` if there is one, and reads it again when you return to the window. Without the file nothing changes. The file belongs in:
+  - Windows: `%APPDATA%\devDocs404\suite\theme.toml`
+  - macOS: `~/Library/Application Support/devDocs404/suite/theme.toml`
+  - Linux: `~/.config/devdocs404/suite/theme.toml`
+- **Use suite theme** in Settings → General turns it off
+
 ## 0.3.0
 
 Shelf now runs on macOS and Linux as well as Windows, with a new look.
